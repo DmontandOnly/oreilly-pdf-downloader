@@ -26,14 +26,22 @@ import sys
 import threading
 import time
 import uuid
+import webbrowser
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import oreilly_downloader as od
 
 PREFS_FILENAME = ".oreilly_gui_prefs.json"
 APP_DIR = od.get_app_dir()
+OREILLY_LOGIN_URL = "https://learning.oreilly.com"
+COOKIE_EXPORT_JS = (
+    "copy(JSON.stringify(document.cookie.split(';').reduce((o, c) => { "
+    "const i = c.indexOf('='); "
+    "if (i > 0) o[c.slice(0, i).trim()] = c.slice(i + 1).trim(); "
+    "return o; }, {}), null, 2));"
+)
 
 # Color palette (clean light editorial theme with restrained O'Reilly crimson accent)
 BG_APP = "#F4F5F7"
@@ -85,6 +93,7 @@ class GuiPrefs:
     resolve_links: bool = True
     resume: bool = True
     clear_cookies_on_exit: bool = True
+    show_cookie_setup_on_launch: bool = True
     timeout: float = 20.0
     retries: int = 2
 
@@ -130,6 +139,9 @@ def load_prefs(path: Path | None = None) -> GuiPrefs:
         resolve_links=bool(data.get("resolve_links", defaults.resolve_links)),
         resume=bool(data.get("resume", defaults.resume)),
         clear_cookies_on_exit=bool(data.get("clear_cookies_on_exit", defaults.clear_cookies_on_exit)),
+        show_cookie_setup_on_launch=bool(
+            data.get("show_cookie_setup_on_launch", defaults.show_cookie_setup_on_launch)
+        ),
         timeout=timeout,
         retries=retries,
     )
@@ -145,6 +157,19 @@ def save_prefs(prefs: GuiPrefs, path: Path | None = None) -> None:
         os.replace(tmp, target)
     except OSError:
         pass
+
+
+def should_prompt_cookie_setup(*, has_cookies: bool, show_on_launch: bool) -> bool:
+    """Return True when the guided cookie setup dialog should appear at startup."""
+    return (not has_cookies) and show_on_launch
+
+
+def save_pasted_cookies(raw: str, dest: Path | None = None) -> tuple[Path, int]:
+    """Validate pasted cookies and save them as JSON. Returns ``(path, count)``."""
+    cookies = od.parse_cookie_content(raw)
+    target = dest or (APP_DIR / "cookies.json")
+    target.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
+    return target, len(cookies)
 
 
 def parse_targets_text(raw: str) -> list[str]:
@@ -302,41 +327,188 @@ def _choose_ui_font() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
+def _build_cookies_dialog(
+    app: OreillyDownloaderApp,
+    *,
+    intro_message: str = "",
+    first_run: bool = False,
+    on_saved: Callable[[], None] | None = None,
+) -> Any:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    existing = getattr(app, "_cookie_dialog", None)
+    if existing is not None and existing.winfo_exists():
+        existing.lift()
+        existing.focus_force()
+        return existing
+
     dialog = tk.Toplevel(app.root)
-    dialog.title("O'Reilly Cookies")
+    app._cookie_dialog = dialog
+    dialog.title("Set Up O'Reilly Cookies" if (first_run or not app._cookie_source) else "O'Reilly Cookies")
     dialog.configure(bg=BG_APP)
-    dialog.geometry("600x430")
-    dialog.minsize(520, 380)
+    dialog.geometry("680x650")
+    dialog.minsize(580, 570)
     dialog.transient(app.root)
     dialog.grab_set()
+
+    def _on_dialog_close() -> None:
+        if getattr(app, "_cookie_dialog", None) is dialog:
+            app._cookie_dialog = None
+        dialog.destroy()
+
+    dialog.protocol("WM_DELETE_WINDOW", _on_dialog_close)
 
     container = ttk.Frame(dialog, style="App.TFrame", padding=16)
     container.pack(fill="both", expand=True)
 
-    status_var = tk.StringVar(value=app.cookie_summary_text())
-    ttk.Label(container, text="Session Cookies", style="SectionTitle.TLabel").pack(anchor="w")
+    # Header
+    title_text = "Set Up Your O'Reilly Cookies" if (first_run or not app._cookie_source) else "O'Reilly Session Cookies"
+    ttk.Label(container, text=title_text, style="Title.TLabel").pack(anchor="w")
     ttk.Label(
         container,
-        textvariable=status_var,
+        text=(
+            "Follow these 3 quick steps so the app can export books from your active O'Reilly "
+            "subscription. Cookies stay local and are automatically cleared when finished or on close."
+        ),
         style="Muted.TLabel",
-        wraplength=560,
+        wraplength=630,
         justify="left",
-    ).pack(anchor="w", pady=(2, 12))
+    ).pack(anchor="w", pady=(2, 10))
 
-    # Row: Choose existing file
-    file_card = ttk.Frame(container, style="Card.TFrame", padding=12)
-    file_card.pack(fill="x", pady=(0, 12))
-    ttk.Label(file_card, text="Cookies file", style="CardLabelBold.TLabel").pack(anchor="w")
+    # Contextual notice banner (first run / missing cookies on Start Queue)
+    if intro_message:
+        banner = tk.Frame(
+            container,
+            bg="#FFFBEB",
+            highlightbackground="#FDE68A",
+            highlightthickness=1,
+            padx=10,
+            pady=7,
+        )
+        banner.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            banner,
+            text=intro_message,
+            bg="#FFFBEB",
+            fg="#92400E",
+            font=(app.font_family, 9),
+            justify="left",
+            wraplength=620,
+            anchor="w",
+        ).pack(fill="x")
 
-    file_row = ttk.Frame(file_card, style="Card.TFrame")
-    file_row.pack(fill="x", pady=(6, 0))
+    # ---- Step 1: Sign in ----
+    step1_outer = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
+    step1_outer.pack(fill="x", pady=(0, 8))
+    step1 = ttk.Frame(step1_outer, style="Card.TFrame", padding=(12, 10))
+    step1.pack(fill="x")
+
+    step1_row = ttk.Frame(step1, style="Card.TFrame")
+    step1_row.pack(fill="x")
+    step1_text = ttk.Frame(step1_row, style="Card.TFrame")
+    step1_text.pack(side="left", fill="x", expand=True, padx=(0, 10))
+    ttk.Label(step1_text, text="1. Sign in to O'Reilly Learning", style="CardLabelBold.TLabel").pack(anchor="w")
+    ttk.Label(
+        step1_text,
+        text="Open learning.oreilly.com in Google Chrome and sign in to your account.",
+        style="CardMuted.TLabel",
+        wraplength=460,
+        justify="left",
+    ).pack(anchor="w", pady=(2, 0))
+
+    def on_open_oreilly() -> None:
+        try:
+            webbrowser.open(OREILLY_LOGIN_URL)
+        except Exception as exc:
+            messagebox.showerror("Could not open browser", str(exc), parent=dialog)
+
+    ttk.Button(
+        step1_row,
+        text="Open O'Reilly ↗",
+        command=on_open_oreilly,
+        style="Secondary.TButton",
+    ).pack(side="right", anchor="center")
+
+    # ---- Step 2: Copy console snippet ----
+    step2_outer = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
+    step2_outer.pack(fill="x", pady=(0, 8))
+    step2 = ttk.Frame(step2_outer, style="Card.TFrame", padding=(12, 10))
+    step2.pack(fill="x")
+
+    step2_head = ttk.Frame(step2, style="Card.TFrame")
+    step2_head.pack(fill="x")
+    ttk.Label(step2_head, text="2. Copy your cookies from DevTools", style="CardLabelBold.TLabel").pack(side="left")
+
+    copy_btn_var = tk.StringVar(value="Copy Snippet")
+
+    def on_copy_snippet() -> None:
+        dialog.clipboard_clear()
+        dialog.clipboard_append(COOKIE_EXPORT_JS)
+        dialog.update_idletasks()
+        copy_btn_var.set("Copied ✓")
+        feedback_var.set("Snippet copied! Paste it into Chrome's DevTools Console and press Enter.")
+        feedback_label.configure(fg="#166534")
+        dialog.after(2200, lambda: copy_btn_var.set("Copy Snippet") if dialog.winfo_exists() else None)
+
+    ttk.Button(
+        step2_head,
+        textvariable=copy_btn_var,
+        command=on_copy_snippet,
+        style="Secondary.TButton",
+    ).pack(side="right")
+
+    ttk.Label(
+        step2,
+        text=(
+            "On learning.oreilly.com, press F12 (or Ctrl+Shift+I), click the Console tab, "
+            "paste this snippet, and press Enter — it copies your cookies to the clipboard:"
+        ),
+        style="CardMuted.TLabel",
+        wraplength=620,
+        justify="left",
+    ).pack(anchor="w", pady=(3, 6))
+
+    snippet_box = tk.Text(
+        step2,
+        height=3,
+        wrap="char",
+        font=("Consolas" if sys.platform.startswith("win") else "DejaVu Sans Mono", 8),
+        relief="flat",
+        borderwidth=0,
+        highlightthickness=1,
+        highlightbackground=BORDER,
+        bg=BG_SUBTLE,
+        fg=TEXT_PRIMARY,
+        padx=8,
+        pady=6,
+    )
+    snippet_box.insert("1.0", COOKIE_EXPORT_JS)
+    snippet_box.configure(state="disabled")
+    snippet_box.pack(fill="x")
+
+    ttk.Label(
+        step2,
+        text=(
+            "Tip: JavaScript can't read HttpOnly cookies. If O'Reilly later rejects them (401/403), "
+            "export cookies as JSON or Netscape cookies.txt using a browser extension like Cookie-Editor."
+        ),
+        style="CardMuted.TLabel",
+        wraplength=620,
+        justify="left",
+    ).pack(anchor="w", pady=(5, 0))
+
+    # ---- Step 3: Paste or load cookies ----
+    step3_outer = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
+    step3_outer.pack(fill="both", expand=True, pady=(0, 8))
+    step3 = ttk.Frame(step3_outer, style="Card.TFrame", padding=(12, 10))
+    step3.pack(fill="both", expand=True)
+
+    step3_head = ttk.Frame(step3, style="Card.TFrame")
+    step3_head.pack(fill="x")
+    ttk.Label(step3_head, text="3. Paste cookies here or load a file", style="CardLabelBold.TLabel").pack(side="left")
+
     path_var = tk.StringVar(value=app.prefs.cookie_file or str(app.detected_cookie_path or ""))
-    path_entry = ttk.Entry(file_row, textvariable=path_var)
-    path_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
     def on_browse_file() -> None:
         chosen = filedialog.askopenfilename(
@@ -354,37 +526,72 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
         try:
             cookies, src = od.load_cookies(cookie_file=Path(chosen))
         except od.DownloaderError as exc:
-            messagebox.showerror("Invalid cookies file", str(exc), parent=dialog)
+            feedback_var.set(f"Invalid file: {str(exc).splitlines()[0]}")
+            feedback_label.configure(fg="#991B1B")
             return
         path_var.set(chosen)
         app.set_cookie_file(chosen, len(cookies), src)
-        status_var.set(app.cookie_summary_text())
+        feedback_var.set(f"Loaded {len(cookies)} cookies from {Path(chosen).name}.")
+        feedback_label.configure(fg="#166534")
+        if on_saved is not None:
+            _on_dialog_close()
+            on_saved()
 
     def on_auto_detect() -> None:
         app.set_cookie_file("", 0, "")
         app.refresh_cookie_status()
         path_var.set(str(app.detected_cookie_path or ""))
-        status_var.set(app.cookie_summary_text())
+        if app._cookie_source:
+            feedback_var.set(f"Detected {app._cookie_count} cookies in {Path(app._cookie_source).name}.")
+            feedback_label.configure(fg="#166534")
+        else:
+            feedback_var.set("No cookies file found next to the app yet.")
+            feedback_label.configure(fg=TEXT_MUTED)
 
-    ttk.Button(file_row, text="Browse…", command=on_browse_file, style="Secondary.TButton").pack(
-        side="left", padx=(0, 6)
+    def on_paste_clipboard() -> None:
+        try:
+            clip = dialog.clipboard_get().strip()
+        except tk.TclError:
+            feedback_var.set("Your clipboard is empty. Copy cookies from Chrome first.")
+            feedback_label.configure(fg="#92400E")
+            return
+        if not clip:
+            feedback_var.set("Your clipboard is empty. Copy cookies from Chrome first.")
+            feedback_label.configure(fg="#92400E")
+            return
+        paste_box.delete("1.0", "end")
+        paste_box.insert("1.0", clip)
+        try:
+            parsed = od.parse_cookie_content(clip)
+        except od.DownloaderError as exc:
+            feedback_var.set(f"Pasted text doesn't look like valid cookies: {str(exc).splitlines()[0]}")
+            feedback_label.configure(fg="#991B1B")
+            return
+        feedback_var.set(f"Valid! Found {len(parsed)} cookies — click Save to finish.")
+        feedback_label.configure(fg="#166534")
+
+    ttk.Button(step3_head, text="Auto-detect", command=on_auto_detect, style="Secondary.TButton").pack(side="right")
+    ttk.Button(step3_head, text="Browse File…", command=on_browse_file, style="Secondary.TButton").pack(
+        side="right", padx=(0, 6)
     )
-    ttk.Button(file_row, text="Auto-detect", command=on_auto_detect, style="Secondary.TButton").pack(side="left")
+    ttk.Button(
+        step3_head,
+        text="Paste from Clipboard",
+        command=on_paste_clipboard,
+        style="Secondary.TButton",
+    ).pack(side="right", padx=(0, 6))
 
-    # Paste & save card
-    paste_card = ttk.Frame(container, style="Card.TFrame", padding=12)
-    paste_card.pack(fill="both", expand=True, pady=(0, 12))
     ttk.Label(
-        paste_card,
-        text="Or paste cookies directly (JSON dict, Cookie-Editor array, Netscape, or raw header)",
-        style="CardLabelBold.TLabel",
-    ).pack(anchor="w")
+        step3,
+        text="Accepts JSON dict, Cookie-Editor array, Netscape cookies.txt, or raw header string.",
+        style="CardMuted.TLabel",
+    ).pack(anchor="w", pady=(3, 6))
 
-    text_wrap = ttk.Frame(paste_card, style="Card.TFrame")
-    text_wrap.pack(fill="both", expand=True, pady=(6, 0))
+    text_wrap = ttk.Frame(step3, style="Card.TFrame")
+    text_wrap.pack(fill="both", expand=True)
     paste_box = tk.Text(
         text_wrap,
-        height=7,
+        height=5,
         wrap="word",
         font=(app.font_family, 9),
         relief="flat",
@@ -402,22 +609,55 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
     paste_box.pack(side="left", fill="both", expand=True)
     scroll.pack(side="right", fill="y")
 
+    feedback_var = tk.StringVar(value=app.cookie_summary_text())
+    feedback_label = tk.Label(
+        step3,
+        textvariable=feedback_var,
+        bg=BG_CARD,
+        fg="#166534" if app._cookie_source else TEXT_MUTED,
+        font=(app.font_family, 8),
+        justify="left",
+        anchor="w",
+        wraplength=620,
+    )
+    feedback_label.pack(fill="x", pady=(6, 0))
+
+    # Startup preference checkbox
+    show_startup_var = tk.BooleanVar(value=app.prefs.show_cookie_setup_on_launch)
+
+    def on_toggle_startup_pref() -> None:
+        app.prefs.show_cookie_setup_on_launch = bool(show_startup_var.get())
+        save_prefs(app.prefs, app.prefs_path)
+
+    ttk.Checkbutton(
+        container,
+        text="Show this setup guide on startup when no cookies are found",
+        variable=show_startup_var,
+        command=on_toggle_startup_pref,
+        style="App.TCheckbutton",
+    ).pack(anchor="w", pady=(0, 8))
+
     def on_save_pasted() -> None:
         raw = paste_box.get("1.0", "end").strip()
         if not raw:
-            messagebox.showwarning("Nothing pasted", "Paste your O'Reilly cookies first.", parent=dialog)
+            feedback_var.set("Paste your O'Reilly cookies above (or click Browse File…).")
+            feedback_label.configure(fg="#92400E")
             return
         try:
-            cookies = od.parse_cookie_content(raw)
+            dest, count = save_pasted_cookies(raw)
         except od.DownloaderError as exc:
-            messagebox.showerror("Could not parse cookies", str(exc), parent=dialog)
+            feedback_var.set(f"Could not parse cookies: {str(exc).splitlines()[0]}")
+            feedback_label.configure(fg="#991B1B")
             return
-        dest = APP_DIR / "cookies.json"
-        dest.write_text(json.dumps(cookies, indent=2), encoding="utf-8")
         path_var.set(str(dest))
-        app.set_cookie_file(str(dest), len(cookies), str(dest))
-        status_var.set(f"Saved {len(cookies)} cookies to {dest.name}.")
+        app.set_cookie_file(str(dest), count, str(dest))
         paste_box.delete("1.0", "end")
+        feedback_var.set(f"Saved {count} cookies to {dest.name}.")
+        feedback_label.configure(fg="#166534")
+        if on_saved is not None or first_run:
+            _on_dialog_close()
+            if on_saved is not None:
+                on_saved()
 
     # Bottom action bar
     actions = ttk.Frame(container, style="App.TFrame")
@@ -430,10 +670,12 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
             cookie_file = Path(app.prefs.cookie_file) if app.prefs.cookie_file else None
             cookies, _ = od.load_cookies(cookie_file=cookie_file)
         except od.DownloaderError as exc:
-            status_var.set(f"Error: {str(exc).splitlines()[0]}")
+            feedback_var.set(f"Error: {str(exc).splitlines()[0]}")
+            feedback_label.configure(fg="#991B1B")
             return
         verify_btn.configure(state="disabled")
-        status_var.set("Checking cookies with learning.oreilly.com…")
+        feedback_var.set("Checking cookies with learning.oreilly.com…")
+        feedback_label.configure(fg=TEXT_MUTED)
 
         def worker() -> None:
             session = od.build_session(cookies)
@@ -448,7 +690,8 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
                 app.set_cookie_verified(ok, msg)
                 if dialog.winfo_exists():
                     verify_btn.configure(state="normal")
-                    status_var.set(msg)
+                    feedback_var.set(msg)
+                    feedback_label.configure(fg="#166534" if ok else "#991B1B")
 
             app.root.after(0, done)
 
@@ -459,20 +702,26 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
         removed = app.clear_all_cookies(reason="manual clear")
         path_var.set("")
         if removed:
-            status_var.set(f"Cleared saved cookies: {', '.join(p.name for p in removed)}.")
+            feedback_var.set(f"Cleared saved cookies: {', '.join(p.name for p in removed)}.")
         else:
-            status_var.set("No saved cookie files remained; session state cleared.")
+            feedback_var.set("No saved cookie files remained; session state cleared.")
+        feedback_label.configure(fg=TEXT_MUTED)
 
     verify_btn.configure(command=on_verify)
     verify_btn.pack(side="left")
 
-    ttk.Button(actions, text="Save Pasted", command=on_save_pasted, style="Primary.TButton").pack(
-        side="left", padx=(8, 0)
-    )
     ttk.Button(actions, text="Clear Cookies Now", command=on_clear_now, style="Retry.TButton").pack(
         side="left", padx=(8, 0)
     )
-    ttk.Button(actions, text="Close", command=dialog.destroy, style="Secondary.TButton").pack(side="right")
+
+    save_label = "Save & Continue" if (on_saved is not None or first_run) else "Save Cookies"
+    ttk.Button(actions, text=save_label, command=on_save_pasted, style="Primary.TButton").pack(side="right")
+    cancel_label = "Skip for Now" if first_run else "Close"
+    ttk.Button(actions, text=cancel_label, command=_on_dialog_close, style="Secondary.TButton").pack(
+        side="right", padx=(0, 8)
+    )
+
+    return dialog
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +797,28 @@ class OreillyDownloaderApp:
         self._update_footer()
 
         self.root.after(75, self._drain_ui_events)
+        if should_prompt_cookie_setup(
+            has_cookies=bool(self._cookie_source),
+            show_on_launch=self.prefs.show_cookie_setup_on_launch,
+        ):
+            self.root.after(200, self._maybe_show_cookie_setup)
+
+    def _maybe_show_cookie_setup(self) -> None:
+        if not self.root.winfo_exists():
+            return
+        if not should_prompt_cookie_setup(
+            has_cookies=bool(self._cookie_source),
+            show_on_launch=self.prefs.show_cookie_setup_on_launch,
+        ):
+            return
+        _build_cookies_dialog(
+            self,
+            first_run=True,
+            intro_message=(
+                "No O'Reilly cookies were detected yet. Grab them once below to start downloading — "
+                "or click 'Skip for Now' to explore the queue first."
+            ),
+        )
 
     # ------------------------------------------------------------------
     # Styling & layout
@@ -622,6 +893,17 @@ class OreillyDownloaderApp:
             background=BG_APP,
             foreground=TEXT_PRIMARY,
             font=(f, 9),
+        )
+        style.configure(
+            "App.TCheckbutton",
+            background=BG_APP,
+            foreground=TEXT_MUTED,
+            font=(f, 8),
+        )
+        style.map(
+            "App.TCheckbutton",
+            background=[("active", BG_APP)],
+            foreground=[("active", TEXT_PRIMARY)],
         )
         style.configure(
             "Card.TCheckbutton",
@@ -1488,11 +1770,14 @@ class OreillyDownloaderApp:
         explicit_cookie = Path(self.prefs.cookie_file) if self.prefs.cookie_file else None
         try:
             cookies, src = od.load_cookies(cookie_file=explicit_cookie)
-        except od.DownloaderError as exc:
-            messagebox.showerror(
-                "Cookies required",
-                f"{exc}\n\nClick 'Cookies…' in the top-right to select or paste your cookies.",
-                parent=self.root,
+        except od.DownloaderError:
+            _build_cookies_dialog(
+                self,
+                intro_message=(
+                    "O'Reilly cookies are needed before downloading. Follow the 3 steps below "
+                    "and your queue will start automatically once saved."
+                ),
+                on_saved=self.start_queue,
             )
             return
 

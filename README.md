@@ -104,7 +104,7 @@ The desktop interface gives you:
 - **Auto-renaming by book title**: fetched book titles automatically name each output PDF.
 - **Choose save folder**: pick any download location with **Browse…** (remembered between sessions).
 - **One-click resume & retry**: stop anytime or hit **Retry Failed** to re-render only missing/failed chapters from cache.
-- **Cookie manager**: click **Cookies…** to pick a file, paste cookies directly, verify them online, or clear them manually.
+- **Guided cookie setup**: on first run (or whenever cookies are missing), walks you step by step through signing in, copying cookies from DevTools with a one-click snippet button, pasting from clipboard, verifying online, or clearing them manually.
 - **Automatic cookie cleanup**: clears in-memory session cookies, Chrome storage, and saved cookie files when the queue completes or when you close the app (toggleable in **Options ▾**).
 - **Clean defaults**: workers, page size, margin, subfolder, and link options are tucked behind **Options ▾**.
 

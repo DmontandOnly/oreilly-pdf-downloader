@@ -289,6 +289,33 @@ class TestCoreDownloaderHooks(unittest.TestCase):
                 self.assertEqual(od.get_app_dir(), Path(tmp).resolve())
         self.assertEqual(od.get_app_dir(), Path(od.__file__).resolve().parent)
 
+    def test_should_prompt_cookie_setup(self) -> None:
+        self.assertTrue(gui.should_prompt_cookie_setup(has_cookies=False, show_on_launch=True))
+        self.assertFalse(gui.should_prompt_cookie_setup(has_cookies=True, show_on_launch=True))
+        self.assertFalse(gui.should_prompt_cookie_setup(has_cookies=False, show_on_launch=False))
+        self.assertFalse(gui.should_prompt_cookie_setup(has_cookies=True, show_on_launch=False))
+
+    def test_save_pasted_cookies_and_snippet(self) -> None:
+        self.assertIn("document.cookie", gui.COOKIE_EXPORT_JS)
+        self.assertIn("copy(", gui.COOKIE_EXPORT_JS)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "cookies.json"
+            saved_path, count = gui.save_pasted_cookies('{"orm-jwt": "tok", "s": "1"}', dest=dest)
+            self.assertEqual(saved_path, dest)
+            self.assertEqual(count, 2)
+            self.assertEqual(od.parse_cookie_content(dest.read_text(encoding="utf-8")), {"orm-jwt": "tok", "s": "1"})
+            with self.assertRaises(od.DownloaderError):
+                gui.save_pasted_cookies("{bad json", dest=dest)
+
+    def test_show_cookie_setup_on_launch_pref_defaults_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = Path(tmp) / "prefs.json"
+            prefs = gui.load_prefs(prefs_file)
+            self.assertTrue(prefs.show_cookie_setup_on_launch)
+            prefs.show_cookie_setup_on_launch = False
+            gui.save_prefs(prefs, prefs_file)
+            self.assertFalse(gui.load_prefs(prefs_file).show_cookie_setup_on_launch)
+
 
 if __name__ == "__main__":
     unittest.main()
