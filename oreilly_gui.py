@@ -33,7 +33,7 @@ from typing import Any
 import oreilly_downloader as od
 
 PREFS_FILENAME = ".oreilly_gui_prefs.json"
-APP_DIR = Path(__file__).resolve().parent
+APP_DIR = od.get_app_dir()
 
 # Color palette (clean light editorial theme with restrained O'Reilly crimson accent)
 BG_APP = "#F4F5F7"

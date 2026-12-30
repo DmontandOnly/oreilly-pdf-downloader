@@ -261,9 +261,16 @@ def load_batch_ids(batch_path: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def get_app_dir() -> Path:
+    """Return the directory containing the running script or frozen executable."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def find_default_cookie_file(search_dirs: Iterable[Path] | None = None) -> Path | None:
     """Find a cookies file in common locations (case-insensitive)."""
-    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), Path(__file__).resolve().parent]
+    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), get_app_dir()]
     lower_candidates = {name.lower() for name in DEFAULT_COOKIE_CANDIDATES}
     seen: set[Path] = set()
     for directory in dirs:
@@ -415,7 +422,7 @@ def clear_saved_cookies(
         if resolved.is_file():
             candidates.add(resolved)
 
-    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), Path(__file__).resolve().parent]
+    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), get_app_dir()]
     lower_names = {name.lower() for name in DEFAULT_COOKIE_CANDIDATES}
     for directory in dirs:
         try:

@@ -279,6 +279,16 @@ class TestCoreDownloaderHooks(unittest.TestCase):
             gui.save_prefs(prefs, prefs_file)
             self.assertFalse(gui.load_prefs(prefs_file).clear_cookies_on_exit)
 
+    def test_get_app_dir_frozen_and_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_exe = Path(tmp) / "OReillyPDFDownloader.exe"
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "executable", str(fake_exe)),
+            ):
+                self.assertEqual(od.get_app_dir(), Path(tmp).resolve())
+        self.assertEqual(od.get_app_dir(), Path(od.__file__).resolve().parent)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,9 @@
 !/tests/
 !/tests/test_oreilly_downloader.py
 !/tests/test_oreilly_gui.py
+!/.github/
+!/.github/workflows/
+!/.github/workflows/build-windows-exe.yml
 
 # Explicitly re-ignore sensitive/generated files even if matched anywhere
 cookies.json
