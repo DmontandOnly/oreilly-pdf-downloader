@@ -1,0 +1,28 @@
+# Ignore everything by default so cookies, PDFs, and downloaded books
+# can never be accidentally committed or pushed.
+*
+
+# Explicitly allow only repository source code, tests, launcher, and docs
+!/.gitignore
+!/README.md
+!/DISCLAIMER.md
+!/LICENSE
+!/requirements.txt
+!/cookies.example.json
+!/oreilly_downloader.py
+!/download_oreilly.bat
+!/tests/
+!/tests/test_oreilly_downloader.py
+
+# Explicitly re-ignore sensitive/generated files even if matched anywhere
+cookies.json
+Cookies.JSON
+Cookies.json
+cookies.txt
+Cookies.txt
+*.pdf
+*.epub
+*.tmp
+__pycache__/
+*.py[cod]
+.oreilly_cache/
