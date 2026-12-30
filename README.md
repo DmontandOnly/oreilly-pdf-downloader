@@ -95,7 +95,8 @@ The desktop interface gives you:
 - **Auto-renaming by book title**: fetched book titles automatically name each output PDF.
 - **Choose save folder**: pick any download location with **Browse…** (remembered between sessions).
 - **One-click resume & retry**: stop anytime or hit **Retry Failed** to re-render only missing/failed chapters from cache.
-- **Cookie manager**: click **Cookies…** to pick a file, paste cookies directly, or verify them online.
+- **Cookie manager**: click **Cookies…** to pick a file, paste cookies directly, verify them online, or clear them manually.
+- **Automatic cookie cleanup**: clears in-memory session cookies, Chrome storage, and saved cookie files when the queue completes or when you close the app (toggleable in **Options ▾**).
 - **Clean defaults**: workers, page size, margin, subfolder, and link options are tucked behind **Options ▾**.
 
 ### Option 2: Windows Interactive CLI Launcher
@@ -159,6 +160,7 @@ Resume an interrupted download:
 | `--page-size SIZE` | `letter` | `letter`, `a4`, `legal`, or CSS dimensions |
 | `--margin DIM` | `0.6in` | CSS `@page` margin (e.g., `0.6in`, `15mm`) |
 | `--no-resolve-links` | off | Skip cross-chapter link rewriting (faster/less RAM) |
+| `--keep-cookies` | off | Keep saved cookies file after a completed download (default: wipe cookies on finish) |
 | `-v, --verbose` | off | Print extra diagnostics (retries, skipped cookies) |
 
 ---

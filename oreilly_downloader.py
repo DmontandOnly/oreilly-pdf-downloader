@@ -397,6 +397,65 @@ def load_cookies(*, inline: str | None = None, cookie_file: Path | None = None) 
     return cookies, str(path)
 
 
+def clear_saved_cookies(
+    explicit_paths: Iterable[Path] = (),
+    search_dirs: Iterable[Path] | None = None,
+) -> list[Path]:
+    """Overwrite and delete saved session cookie files.
+
+    Never deletes ``cookies.example.json`` or unrelated files.
+    Returns the list of removed file paths.
+    """
+    candidates: set[Path] = set()
+    for raw_path in explicit_paths:
+        try:
+            resolved = Path(raw_path).resolve()
+        except OSError:
+            continue
+        if resolved.is_file():
+            candidates.add(resolved)
+
+    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), Path(__file__).resolve().parent]
+    lower_names = {name.lower() for name in DEFAULT_COOKIE_CANDIDATES}
+    for directory in dirs:
+        try:
+            resolved_dir = directory.resolve()
+        except OSError:
+            continue
+        if not resolved_dir.is_dir():
+            continue
+        try:
+            entries = list(resolved_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_file() and entry.name.lower() in lower_names:
+                try:
+                    candidates.add(entry.resolve())
+                except OSError:
+                    continue
+
+    removed: list[Path] = []
+    for path in sorted(candidates):
+        if path.name.lower() == "cookies.example.json":
+            continue
+        try:
+            size = path.stat().st_size
+            if size > 0:
+                with path.open("r+b") as fh:
+                    fh.write(b"\x00" * size)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+        except OSError:
+            pass
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path)
+        except OSError:
+            continue
+    return removed
+
+
 # ---------------------------------------------------------------------------
 # O'Reilly API client with retries
 # ---------------------------------------------------------------------------
@@ -1099,6 +1158,21 @@ def render_chapters(
 
     def _quit_driver(driver) -> None:
         try:
+            driver.delete_all_cookies()
+        except Exception:
+            pass
+        try:
+            driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+        except Exception:
+            pass
+        try:
+            driver.execute_cdp_cmd(
+                "Storage.clearDataForOrigin",
+                {"origin": BASE_URL, "storageTypes": "all"},
+            )
+        except Exception:
+            pass
+        try:
             driver.quit()
         except Exception:
             pass
@@ -1530,6 +1604,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip rewriting cross-chapter hyperlinks (faster and uses less RAM on huge books).",
     )
     parser.add_argument(
+        "--keep-cookies",
+        dest="clear_cookies",
+        action="store_false",
+        default=True,
+        help="Keep saved cookies file after download completes (default: clear all cookies).",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1568,18 +1649,26 @@ def main(argv: list[str] | None = None) -> int:
     session = build_session(cookies)
 
     if args.check_cookies:
-        book_id = None
-        if targets:
-            try:
-                book_id = extract_book_id(targets[0])
-            except DownloaderError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
-        ok, msg = verify_cookies_online(session, book_id)
-        print(msg, file=sys.stderr)
-        return 0 if ok else 1
+        try:
+            book_id = None
+            if targets:
+                try:
+                    book_id = extract_book_id(targets[0])
+                except DownloaderError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 1
+            ok, msg = verify_cookies_online(session, book_id)
+            print(msg, file=sys.stderr)
+            return 0 if ok else 1
+        finally:
+            session.cookies.clear()
+            session.close()
+            cookies.clear()
 
     if not targets:
+        session.cookies.clear()
+        session.close()
+        cookies.clear()
         print(
             "Error: Provide at least one Book ID/URL, --batch file, or --check-cookies.",
             file=sys.stderr,
@@ -1587,11 +1676,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.output and len(targets) > 1:
+        session.cookies.clear()
+        session.close()
+        cookies.clear()
         print("Error: -o/--output can only be used with a single book.", file=sys.stderr)
         return 2
 
     single_book = len(targets) == 1
     failed_books: list[str] = []
+    interrupted = False
 
     try:
         for target in targets:
@@ -1603,10 +1696,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"\nError processing {target}: {exc}", file=sys.stderr)
                 failed_books.append(target)
     except KeyboardInterrupt:
+        interrupted = True
         print("\nInterrupted by user. Completed chapters remain cached for resume.", file=sys.stderr)
         return 130
     finally:
+        session.cookies.clear()
         session.close()
+        cookies.clear()
+        if args.clear_cookies and not args.dry_run and not failed_books and not interrupted:
+            explicit = [Path(cookie_source)] if Path(cookie_source).is_file() else []
+            removed = clear_saved_cookies(explicit_paths=explicit)
+            if removed:
+                names = ", ".join(p.name for p in removed)
+                print(f"\nCleared all saved cookie data: {names}", file=sys.stderr)
+            else:
+                print("\nCleared in-memory session cookies.", file=sys.stderr)
 
     if failed_books:
         print(

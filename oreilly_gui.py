@@ -84,6 +84,7 @@ class GuiPrefs:
     create_subfolder: bool = False
     resolve_links: bool = True
     resume: bool = True
+    clear_cookies_on_exit: bool = True
     timeout: float = 20.0
     retries: int = 2
 
@@ -128,6 +129,7 @@ def load_prefs(path: Path | None = None) -> GuiPrefs:
         create_subfolder=bool(data.get("create_subfolder", defaults.create_subfolder)),
         resolve_links=bool(data.get("resolve_links", defaults.resolve_links)),
         resume=bool(data.get("resume", defaults.resume)),
+        clear_cookies_on_exit=bool(data.get("clear_cookies_on_exit", defaults.clear_cookies_on_exit)),
         timeout=timeout,
         retries=retries,
     )
@@ -438,7 +440,9 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
             try:
                 ok, msg = od.verify_cookies_online(session)
             finally:
+                session.cookies.clear()
                 session.close()
+                cookies.clear()
 
             def done() -> None:
                 app.set_cookie_verified(ok, msg)
@@ -450,10 +454,22 @@ def _build_cookies_dialog(app: OreillyDownloaderApp) -> None:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def on_clear_now() -> None:
+        paste_box.delete("1.0", "end")
+        removed = app.clear_all_cookies(reason="manual clear")
+        path_var.set("")
+        if removed:
+            status_var.set(f"Cleared saved cookies: {', '.join(p.name for p in removed)}.")
+        else:
+            status_var.set("No saved cookie files remained; session state cleared.")
+
     verify_btn.configure(command=on_verify)
     verify_btn.pack(side="left")
 
     ttk.Button(actions, text="Save Pasted", command=on_save_pasted, style="Primary.TButton").pack(
+        side="left", padx=(8, 0)
+    )
+    ttk.Button(actions, text="Clear Cookies Now", command=on_clear_now, style="Retry.TButton").pack(
         side="left", padx=(8, 0)
     )
     ttk.Button(actions, text="Close", command=dialog.destroy, style="Secondary.TButton").pack(side="right")
@@ -505,6 +521,7 @@ class OreillyDownloaderApp:
         self.create_subfolder_var = tk.BooleanVar(value=self.prefs.create_subfolder)
         self.resolve_links_var = tk.BooleanVar(value=self.prefs.resolve_links)
         self.resume_var = tk.BooleanVar(value=self.prefs.resume)
+        self.clear_cookies_on_exit_var = tk.BooleanVar(value=self.prefs.clear_cookies_on_exit)
         self.timeout_var = tk.IntVar(value=int(round(self.prefs.timeout)))
         self.retries_var = tk.IntVar(value=self.prefs.retries)
 
@@ -898,6 +915,13 @@ class OreillyDownloaderApp:
             variable=self.resume_var,
             style="Card.TCheckbutton",
             command=self._sync_prefs_from_ui,
+        ).pack(side="left", padx=(0, 16))
+        ttk.Checkbutton(
+            opt_row2,
+            text="Clear cookies when finished / on close",
+            variable=self.clear_cookies_on_exit_var,
+            style="Card.TCheckbutton",
+            command=self._sync_prefs_from_ui,
         ).pack(side="left")
 
         # ---- 3. Action bar & Progress ----
@@ -1155,6 +1179,36 @@ class OreillyDownloaderApp:
             self.cookie_badge_label.configure(fg="#991B1B", bg="#FEF2F2", highlightbackground="#FECACA")
         self._append_log(f"[Cookies] {msg}")
 
+    def clear_all_cookies(self, *, reason: str = "") -> list[Path]:
+        """Wipe saved cookie files, clear saved cookie path, and reset UI cookie state."""
+        explicit: list[Path] = []
+        if self.prefs.cookie_file:
+            explicit.append(Path(self.prefs.cookie_file))
+        if self._cookie_source:
+            src_path = Path(self._cookie_source)
+            if src_path.is_file():
+                explicit.append(src_path)
+
+        removed = od.clear_saved_cookies(
+            explicit_paths=explicit,
+            search_dirs=[APP_DIR, Path.cwd()],
+        )
+        self.prefs.cookie_file = ""
+        self._cookie_source = ""
+        self._cookie_count = 0
+        self._cookie_ok = None
+        self._cookie_msg = ""
+        self.detected_cookie_path = None
+        save_prefs(self.prefs, self.prefs_path)
+
+        self.cookie_badge_var.set("● Cookies cleared")
+        self.cookie_badge_label.configure(fg=TEXT_MUTED, bg="#F3F4F6", highlightbackground=BORDER)
+        detail = f" ({', '.join(p.name for p in removed)})" if removed else ""
+        prefix = f"Final step ({reason}): " if reason else ""
+        self._append_log(f"{prefix}cleared all cookie data{detail}.")
+        self._update_footer()
+        return removed
+
     def _sync_prefs_from_ui(self) -> None:
         out_dir = self.output_dir_var.get().strip()
         if out_dir:
@@ -1177,6 +1231,7 @@ class OreillyDownloaderApp:
         self.prefs.create_subfolder = bool(self.create_subfolder_var.get())
         self.prefs.resolve_links = bool(self.resolve_links_var.get())
         self.prefs.resume = bool(self.resume_var.get())
+        self.prefs.clear_cookies_on_exit = bool(self.clear_cookies_on_exit_var.get())
         save_prefs(self.prefs, self.prefs_path)
         self._update_footer()
 
@@ -1488,7 +1543,9 @@ class OreillyDownloaderApp:
                     break
                 self._process_single_item(next_item, session, cookies, settings, output_dir)
         finally:
+            session.cookies.clear()
             session.close()
+            cookies.clear()
             self._ui_events.put(("queue_finished", {"stopped": self._stop_event.is_set(), "src": cookie_src}))
 
     def _process_single_item(
@@ -1675,7 +1732,17 @@ class OreillyDownloaderApp:
             self._running = False
             self._active_item_id = None
             stopped = payload.get("stopped", False)
-            self._append_log("Queue paused by user." if stopped else "Queue finished.")
+            has_remaining = any(it.status == "queued" or it.is_retryable for it in self.queue_items)
+            if stopped:
+                self._append_log("Queue paused by user. Cookies remain until you close the app.")
+            elif has_remaining:
+                self._append_log(
+                    "Queue finished with incomplete book(s). Cookies kept for Retry Failed (cleared on close)."
+                )
+            else:
+                self._append_log("Queue finished.")
+                if self.prefs.clear_cookies_on_exit:
+                    self.clear_all_cookies(reason="download complete")
             self._update_controls()
             return
 
@@ -1894,7 +1961,8 @@ class OreillyDownloaderApp:
     def _update_footer(self) -> None:
         folder = self.output_dir_var.get().strip() or str(self.prefs.resolved_output_dir())
         naming = "Subfolder per book" if self.create_subfolder_var.get() else "Flat folder"
-        self.footer_var.set(f"Saving to: {folder}  ·  {naming}  ·  Auto-named by book title")
+        cookies_note = " · Auto-clear cookies ON" if self.clear_cookies_on_exit_var.get() else ""
+        self.footer_var.set(f"Saving to: {folder}  ·  {naming}  ·  Auto-named by book title{cookies_note}")
 
     def _append_log(self, message: str) -> None:
         timestamp = time.strftime("%H:%M:%S")
@@ -1907,14 +1975,23 @@ class OreillyDownloaderApp:
         from tkinter import messagebox
 
         if self._running:
+            extra = (
+                "\nSaved cookies will be cleared on exit."
+                if self.clear_cookies_on_exit_var.get()
+                else ""
+            )
             if not messagebox.askyesno(
                 "Downloads in progress",
-                "Stop active downloads and close?\nCompleted chapters will stay cached so you can resume later.",
+                f"Stop active downloads and close?\nCompleted chapters will stay cached so you can resume later.{extra}",
                 parent=self.root,
             ):
                 return
             self._stop_event.set()
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                self._worker_thread.join(timeout=1.0)
         self._sync_prefs_from_ui()
+        if self.prefs.clear_cookies_on_exit:
+            self.clear_all_cookies(reason="app closed")
         self.root.destroy()
 
 

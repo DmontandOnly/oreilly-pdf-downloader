@@ -204,6 +204,81 @@ class TestCoreDownloaderHooks(unittest.TestCase):
             self.assertEqual(len(stats.failures), 1)
             self.assertIn((0, "failed"), events)
 
+    def test_clear_saved_cookies_removes_real_cookies_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cookies_json = root / "cookies.json"
+            cookies_txt = root / "Cookies.txt"
+            custom_cookie = root / "my_session.json"
+            example_json = root / "cookies.example.json"
+            unrelated = root / "notes.txt"
+
+            for p in (cookies_json, cookies_txt, custom_cookie, example_json, unrelated):
+                p.write_text('{"secret": "value"}', encoding="utf-8")
+
+            removed = od.clear_saved_cookies(
+                explicit_paths=[custom_cookie, example_json],
+                search_dirs=[root],
+            )
+            self.assertEqual(
+                sorted(p.name for p in removed),
+                ["Cookies.txt", "cookies.json", "my_session.json"],
+            )
+            self.assertFalse(cookies_json.exists())
+            self.assertFalse(cookies_txt.exists())
+            self.assertFalse(custom_cookie.exists())
+            self.assertTrue(example_json.exists())
+            self.assertTrue(unrelated.exists())
+
+    def test_quit_driver_clears_browser_cookies_and_storage(self) -> None:
+        book = _make_sample_book()
+        fake_driver = mock.MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(od, "_make_driver", return_value=fake_driver),
+                mock.patch.object(od, "_inject_cookies"),
+                mock.patch.object(od, "_render_single_chapter"),
+            ):
+                od.render_chapters(
+                    book,
+                    {"session": "abc"},
+                    Path(tmp),
+                    workers=1,
+                    retries=0,
+                )
+        fake_driver.delete_all_cookies.assert_called_once()
+        fake_driver.execute_cdp_cmd.assert_any_call("Network.clearBrowserCookies", {})
+        fake_driver.execute_cdp_cmd.assert_any_call(
+            "Storage.clearDataForOrigin",
+            {"origin": od.BASE_URL, "storageTypes": "all"},
+        )
+        fake_driver.quit.assert_called_once()
+
+    def test_cli_main_clears_cookies_after_success_unless_keep_cookies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cookie_file = Path(tmp) / "cookies.json"
+            cookie_file.write_text('{"orm-jwt": "secret"}', encoding="utf-8")
+            with mock.patch.object(od, "_process_book", return_value=True):
+                rc_keep = od.main(
+                    ["9781787785144", "--cookie-file", str(cookie_file), "--keep-cookies"]
+                )
+            self.assertEqual(rc_keep, 0)
+            self.assertTrue(cookie_file.exists())
+
+            with mock.patch.object(od, "_process_book", return_value=True):
+                rc_clear = od.main(["9781787785144", "--cookie-file", str(cookie_file)])
+            self.assertEqual(rc_clear, 0)
+            self.assertFalse(cookie_file.exists())
+
+    def test_clear_cookies_on_exit_pref_defaults_true(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs_file = Path(tmp) / "prefs.json"
+            prefs = gui.load_prefs(prefs_file)
+            self.assertTrue(prefs.clear_cookies_on_exit)
+            prefs.clear_cookies_on_exit = False
+            gui.save_prefs(prefs, prefs_file)
+            self.assertFalse(gui.load_prefs(prefs_file).clear_cookies_on_exit)
+
 
 if __name__ == "__main__":
     unittest.main()
