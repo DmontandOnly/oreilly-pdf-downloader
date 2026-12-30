@@ -10,9 +10,12 @@
 !/requirements.txt
 !/cookies.example.json
 !/oreilly_downloader.py
+!/oreilly_gui.py
 !/download_oreilly.bat
+!/launch_gui.bat
 !/tests/
 !/tests/test_oreilly_downloader.py
+!/tests/test_oreilly_gui.py
 
 # Explicitly re-ignore sensitive/generated files even if matched anywhere
 cookies.json

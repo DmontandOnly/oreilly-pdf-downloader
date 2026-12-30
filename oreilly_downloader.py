@@ -132,6 +132,7 @@ class RenderStats:
     rendered: int = 0
     retries: int = 0
     failures: list[tuple[int, str, str]] = field(default_factory=list)
+    cancelled: bool = False
     start_time: float = field(default_factory=time.monotonic)
 
 
@@ -951,6 +952,8 @@ def render_chapters(
     margin: str = "0.6in",
     verbose: bool = False,
     on_progress: Callable[[RenderStats, Chapter, str], None] | None = None,
+    on_chapter_event: Callable[[RenderStats, int, Chapter, str, str], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[list[Path], RenderStats]:
     """Render all chapters in parallel with reusable Chrome workers and resume caching."""
     chapters_dir.mkdir(parents=True, exist_ok=True)
@@ -974,10 +977,16 @@ def render_chapters(
             stats.completed += 1
             if on_progress:
                 on_progress(stats, chapter, "cached")
+            if on_chapter_event:
+                on_chapter_event(stats, idx, chapter, "cached", "Resumed from cache")
         else:
             pending.append((idx, chapter, target))
 
     if not pending:
+        return pdf_paths, stats
+
+    if stop_event is not None and stop_event.is_set():
+        stats.cancelled = True
         return pdf_paths, stats
 
     actual_workers = max(1, min(workers, len(pending)))
@@ -985,24 +994,38 @@ def render_chapters(
     for item in pending:
         work_queue.put(item)
 
-    stop_event = threading.Event()
+    fatal_event = threading.Event()
     stats_lock = threading.Lock()
     driver_lock = threading.Lock()
     active_drivers: list = []
 
+    def _is_cancelled() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    def _should_stop() -> bool:
+        return fatal_event.is_set() or _is_cancelled()
+
+    def _emit_event(idx: int, chapter: Chapter, status: str, detail: str = "") -> None:
+        if on_chapter_event:
+            on_chapter_event(stats, idx, chapter, status, detail)
+
     def worker_loop() -> None:
         driver = None
         try:
-            while not stop_event.is_set():
+            while not _should_stop():
                 try:
                     idx, chapter, target = work_queue.get_nowait()
                 except queue.Empty:
                     return
 
+                with stats_lock:
+                    _emit_event(idx, chapter, "rendering", "")
+
                 last_error = ""
                 success = False
+                is_fatal = False
                 for attempt in range(retries + 1):
-                    if stop_event.is_set():
+                    if _should_stop():
                         break
                     try:
                         if driver is None:
@@ -1016,13 +1039,20 @@ def render_chapters(
                     except DownloaderError as exc:
                         # Fatal auth/config error: fail fast instead of retrying or hanging
                         last_error = str(exc)
-                        stop_event.set()
+                        is_fatal = True
+                        fatal_event.set()
                         break
                     except Exception as exc:
                         last_error = str(exc)
-                        if attempt < retries and not stop_event.is_set():
+                        if attempt < retries and not _should_stop():
                             with stats_lock:
                                 stats.retries += 1
+                                _emit_event(
+                                    idx,
+                                    chapter,
+                                    "retrying",
+                                    f"Retry {attempt + 1}/{retries}: {last_error}",
+                                )
                             if verbose:
                                 print(
                                     f"  [retry {attempt + 1}/{retries}] {chapter.title}: {last_error}",
@@ -1035,18 +1065,30 @@ def render_chapters(
                                     if driver in active_drivers:
                                         active_drivers.remove(driver)
                                 driver = None
-                            time.sleep(min(2.0 ** (attempt + 1), 8.0))
+                            backoff = min(2.0 ** (attempt + 1), 8.0)
+                            deadline = time.monotonic() + backoff
+                            while not _should_stop() and time.monotonic() < deadline:
+                                time.sleep(0.2)
 
                 with stats_lock:
-                    stats.completed += 1
                     if success:
+                        stats.completed += 1
                         stats.rendered += 1
                         status = "done"
+                        detail = ""
+                    elif _is_cancelled() and not is_fatal:
+                        stats.cancelled = True
+                        status = "cancelled"
+                        detail = "Stopped"
                     else:
+                        stats.completed += 1
                         stats.failures.append((idx, chapter.title, last_error))
                         status = "failed"
-                    if on_progress:
+                        detail = last_error
+
+                    if status in ("done", "failed") and on_progress:
                         on_progress(stats, chapter, status)
+                    _emit_event(idx, chapter, status, detail)
                 work_queue.task_done()
         finally:
             if driver is not None:
@@ -1067,12 +1109,15 @@ def render_chapters(
             for future in as_completed(futures):
                 future.result()
     except KeyboardInterrupt:
-        stop_event.set()
+        fatal_event.set()
         with driver_lock:
             for drv in list(active_drivers):
                 _quit_driver(drv)
             active_drivers.clear()
         raise
+
+    if _is_cancelled():
+        stats.cancelled = True
 
     return pdf_paths, stats
 
@@ -1213,33 +1258,53 @@ def _configure_console_encoding() -> None:
                 pass
 
 
+def resolve_book_output_paths(
+    book: BookMeta,
+    *,
+    output_dir: str | Path = ".",
+    output: str | Path | None = None,
+    use_id_name: bool = False,
+    no_subfolder: bool = False,
+    keep_chapters: bool = False,
+) -> tuple[Path, Path]:
+    """Return ``(final_pdf_path, chapters_dir)`` for a book."""
+    base_name = book.book_id if use_id_name else sanitize_filename(book.title, fallback=book.book_id)
+    resolved_output_dir = Path(output_dir).resolve()
+
+    if output:
+        pdf_path = Path(output).resolve()
+        if pdf_path.suffix.lower() != ".pdf":
+            pdf_path = pdf_path.with_suffix(".pdf")
+        book_dir = pdf_path.with_suffix("")
+    elif no_subfolder:
+        pdf_path = resolved_output_dir / f"{base_name}.pdf"
+        book_dir = resolved_output_dir / f".{book.book_id}_chapters"
+    else:
+        book_dir = resolved_output_dir / base_name
+        pdf_path = book_dir / f"{base_name}.pdf"
+
+    if keep_chapters:
+        chapters_dir = book_dir / "chapters"
+    else:
+        chapters_dir = resolved_output_dir / ".oreilly_cache" / book.book_id
+
+    return pdf_path, chapters_dir
+
+
 def _resolve_output_paths(
     book: BookMeta,
     args: argparse.Namespace,
     single_book: bool,
 ) -> tuple[Path, Path]:
-    """Return ``(final_pdf_path, chapters_dir)`` for a book."""
-    base_name = book.book_id if args.use_id_name else sanitize_filename(book.title, fallback=book.book_id)
-    output_dir = Path(args.output_dir).resolve()
-
-    if single_book and args.output:
-        pdf_path = Path(args.output).resolve()
-        if pdf_path.suffix.lower() != ".pdf":
-            pdf_path = pdf_path.with_suffix(".pdf")
-        book_dir = pdf_path.with_suffix("")
-    elif args.no_subfolder:
-        pdf_path = output_dir / f"{base_name}.pdf"
-        book_dir = output_dir / f".{book.book_id}_chapters"
-    else:
-        book_dir = output_dir / base_name
-        pdf_path = book_dir / f"{base_name}.pdf"
-
-    if args.keep_chapters:
-        chapters_dir = book_dir / "chapters"
-    else:
-        chapters_dir = output_dir / ".oreilly_cache" / book.book_id
-
-    return pdf_path, chapters_dir
+    """Return ``(final_pdf_path, chapters_dir)`` for a book from CLI args."""
+    return resolve_book_output_paths(
+        book,
+        output_dir=args.output_dir,
+        output=args.output if single_book else None,
+        use_id_name=args.use_id_name,
+        no_subfolder=args.no_subfolder,
+        keep_chapters=args.keep_chapters,
+    )
 
 
 def _print_progress(stats: RenderStats, chapter: Chapter, status: str) -> None:

@@ -82,7 +82,23 @@ Compared to basic sequential `oreilly2pdf` wrapper scripts:
 
 ## Usage
 
-### Option 1: Windows Double-Click Launcher (Easiest)
+### Option 1: Desktop GUI App (Easiest — Zero Extra Dependencies)
+
+Double-click **`launch_gui.bat`** (Windows) or run:
+```bash
+python oreilly_gui.py
+```
+
+The desktop interface gives you:
+- **Multi-book queue**: paste one or more Book IDs/URLs (or import a `.txt` batch list).
+- **Live per-chapter progress**: watch every chapter render/cache in real time, with **All / Failed / Active** filters.
+- **Auto-renaming by book title**: fetched book titles automatically name each output PDF.
+- **Choose save folder**: pick any download location with **Browse…** (remembered between sessions).
+- **One-click resume & retry**: stop anytime or hit **Retry Failed** to re-render only missing/failed chapters from cache.
+- **Cookie manager**: click **Cookies…** to pick a file, paste cookies directly, or verify them online.
+- **Clean defaults**: workers, page size, margin, subfolder, and link options are tucked behind **Options ▾**.
+
+### Option 2: Windows Interactive CLI Launcher
 
 Double-click **`download_oreilly.bat`**. It will:
 1. Check Python, dependencies, and your cookies file.
@@ -90,7 +106,7 @@ Double-click **`download_oreilly.bat`**. It will:
 3. Ask whether to keep individual chapter PDFs (`y/N`), how many parallel Chrome workers to use (default `2`), and page size (`letter`/`a4`, default `letter`).
 4. Build the PDF(s) and report success or actionable error guidance.
 
-### Option 2: Command Line (Windows, macOS, Linux)
+### Option 3: Command Line (Windows, macOS, Linux)
 
 Download a single book by ISBN/ID:
 ```bash
