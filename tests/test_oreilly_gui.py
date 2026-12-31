@@ -348,6 +348,16 @@ class TestCoreDownloaderHooks(unittest.TestCase):
         self.assertIn("Arduino Book", msg)
         self.assertIn("Unexpected container", msg)
 
+        # Book preface text mentioning O'Reilly sign-in must NOT trigger a fatal login error
+        preface_drv = mock.MagicMock()
+        preface_drv.execute_script.return_value = {
+            "url": "https://learning.oreilly.com/library/view/arduino-building-exciting/9781787121072/pr01.html",
+            "title": "Arduino: Building exciting LED based projects",
+            "text": "If you haven't already, sign in to O'Reilly to bookmark this chapter.",
+        }
+        _msg, fatal = od._diagnose_missing_article(preface_drv)
+        self.assertFalse(fatal)
+
     def test_inject_cookies_reports_counts_and_skips(self) -> None:
         logs: list[str] = []
         fake_driver = mock.MagicMock()
@@ -368,6 +378,7 @@ class TestCoreDownloaderHooks(unittest.TestCase):
 
     def test_find_article_js_used_across_scripts(self) -> None:
         cleanup_js = od.build_cleanup_js("9781787121072", ["ch01.html"])
+        self.assertTrue(cleanup_js.lstrip().startswith("return (function()"))
         self.assertIn("findArticle()", cleanup_js)
         self.assertIn("#sbo-rt-content", cleanup_js)
         self.assertIn("findArticle()", od.SCROLL_AND_WAIT_IMAGES_JS)

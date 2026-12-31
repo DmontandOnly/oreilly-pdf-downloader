@@ -786,7 +786,7 @@ def build_cleanup_js(
     css_js = json.dumps(css_text)
 
     return f"""
-(function() {{
+return (function() {{
     const bookId = {book_id_js};
     const knownFiles = {filenames_js};
     const printCss = {css_js};
@@ -1006,20 +1006,33 @@ def _diagnose_missing_article(driver) -> tuple[str, bool]:
     except Exception:
         url = str(getattr(driver, "current_url", "") or "")
 
-    combined = f"{url} {title} {snippet}".lower()
-    if any(tok in combined for tok in ("/login", "signin", "sign in to o'reilly", "log in to o'reilly", "member sign in")):
+    url_l = url.lower()
+    title_l = title.lower()
+    snippet_l = snippet.lower()
+    if (
+        "/login" in url_l
+        or "/signin" in url_l
+        or "member/login" in url_l
+        or title_l.startswith(("sign in", "log in"))
+        or "sign in - o'reilly" in title_l
+        or "log in - o'reilly" in title_l
+        or ("/library/view/" not in url_l and "sign in to o'reilly" in snippet_l)
+    ):
         return (
             "Redirected to O'Reilly login page. Your session cookies expired or are missing HttpOnly auth cookies "
             f"(title={title!r}, url={url}). Refresh cookies and retry.",
             True,
         )
-    if any(tok in combined for tok in ("verify you are human", "just a moment", "attention required", "access denied", "cloudflare")):
+    if (
+        any(tok in title_l for tok in ("just a moment", "attention required", "access denied"))
+        or "verify you are human" in snippet_l
+    ):
         return (
             "O'Reilly returned a verification/access-denied page to headless Chrome "
-            f"(title={title!r}, url={url}). Wait a bit, try --workers 1, or check access in your browser.",
+            f"(title={title!r}, url={url}). Wait a bit, try Workers=1, or check access in your browser.",
             True,
         )
-    if any(tok in combined for tok in ("start your free trial", "subscribe to continue", "upgrade your plan")):
+    if any(tok in snippet_l for tok in ("start your free trial", "subscribe to continue")):
         return (
             f"O'Reilly showed a subscription/paywall page (title={title!r}, url={url}). "
             "Verify your cookies belong to an active subscription with access to this book.",
