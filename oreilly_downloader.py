@@ -1469,15 +1469,18 @@ def resolve_book_output_paths(
         book_dir = pdf_path.with_suffix("")
     elif no_subfolder:
         pdf_path = resolved_output_dir / f"{base_name}.pdf"
-        book_dir = resolved_output_dir / f".{book.book_id}_chapters"
+        book_dir = resolved_output_dir / base_name
     else:
         book_dir = resolved_output_dir / base_name
         pdf_path = book_dir / f"{base_name}.pdf"
 
     if keep_chapters:
-        chapters_dir = book_dir / "chapters"
+        if no_subfolder and not output:
+            chapters_dir = resolved_output_dir / f"{base_name} (chapters)"
+        else:
+            chapters_dir = book_dir / "chapters"
     else:
-        chapters_dir = resolved_output_dir / ".oreilly_cache" / book.book_id
+        chapters_dir = resolved_output_dir / ".oreilly_cache" / base_name
 
     return pdf_path, chapters_dir
 
