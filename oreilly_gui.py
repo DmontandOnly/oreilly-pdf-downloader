@@ -347,8 +347,6 @@ def _build_cookies_dialog(
     app._cookie_dialog = dialog
     dialog.title("Set Up O'Reilly Cookies" if (first_run or not app._cookie_source) else "O'Reilly Cookies")
     dialog.configure(bg=BG_APP)
-    dialog.geometry("680x650")
-    dialog.minsize(580, 570)
     dialog.transient(app.root)
     dialog.grab_set()
 
@@ -359,7 +357,7 @@ def _build_cookies_dialog(
 
     dialog.protocol("WM_DELETE_WINDOW", _on_dialog_close)
 
-    container = ttk.Frame(dialog, style="App.TFrame", padding=16)
+    container = ttk.Frame(dialog, style="App.TFrame", padding=(16, 12, 16, 12))
     container.pack(fill="both", expand=True)
 
     # Header
@@ -372,9 +370,9 @@ def _build_cookies_dialog(
             "subscription. Cookies stay local and are automatically cleared when finished or on close."
         ),
         style="Muted.TLabel",
-        wraplength=630,
+        wraplength=650,
         justify="left",
-    ).pack(anchor="w", pady=(2, 10))
+    ).pack(anchor="w", pady=(2, 8))
 
     # Contextual notice banner (first run / missing cookies on Start Queue)
     if intro_message:
@@ -384,9 +382,9 @@ def _build_cookies_dialog(
             highlightbackground="#FDE68A",
             highlightthickness=1,
             padx=10,
-            pady=7,
+            pady=6,
         )
-        banner.pack(fill="x", pady=(0, 10))
+        banner.pack(fill="x", pady=(0, 8))
         tk.Label(
             banner,
             text=intro_message,
@@ -394,14 +392,35 @@ def _build_cookies_dialog(
             fg="#92400E",
             font=(app.font_family, 9),
             justify="left",
-            wraplength=620,
+            wraplength=640,
             anchor="w",
         ).pack(fill="x")
 
+    # ---- Bottom controls (packed side="bottom" FIRST so buttons are never clipped!) ----
+    footer_wrap = ttk.Frame(container, style="App.TFrame")
+    footer_wrap.pack(side="bottom", fill="x", pady=(8, 0))
+
+    show_startup_var = tk.BooleanVar(value=app.prefs.show_cookie_setup_on_launch)
+
+    def on_toggle_startup_pref() -> None:
+        app.prefs.show_cookie_setup_on_launch = bool(show_startup_var.get())
+        save_prefs(app.prefs, app.prefs_path)
+
+    ttk.Checkbutton(
+        footer_wrap,
+        text="Show this setup guide on startup when no cookies are found",
+        variable=show_startup_var,
+        command=on_toggle_startup_pref,
+        style="App.TCheckbutton",
+    ).pack(anchor="w", pady=(0, 8))
+
+    actions = ttk.Frame(footer_wrap, style="App.TFrame")
+    actions.pack(fill="x")
+
     # ---- Step 1: Sign in ----
     step1_outer = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-    step1_outer.pack(fill="x", pady=(0, 8))
-    step1 = ttk.Frame(step1_outer, style="Card.TFrame", padding=(12, 10))
+    step1_outer.pack(fill="x", pady=(0, 6))
+    step1 = ttk.Frame(step1_outer, style="Card.TFrame", padding=(12, 8))
     step1.pack(fill="x")
 
     step1_row = ttk.Frame(step1, style="Card.TFrame")
@@ -413,7 +432,7 @@ def _build_cookies_dialog(
         step1_text,
         text="Open learning.oreilly.com in Google Chrome and sign in to your account.",
         style="CardMuted.TLabel",
-        wraplength=460,
+        wraplength=480,
         justify="left",
     ).pack(anchor="w", pady=(2, 0))
 
@@ -432,8 +451,8 @@ def _build_cookies_dialog(
 
     # ---- Step 2: Copy console snippet ----
     step2_outer = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-    step2_outer.pack(fill="x", pady=(0, 8))
-    step2 = ttk.Frame(step2_outer, style="Card.TFrame", padding=(12, 10))
+    step2_outer.pack(fill="x", pady=(0, 6))
+    step2 = ttk.Frame(step2_outer, style="Card.TFrame", padding=(12, 8))
     step2.pack(fill="x")
 
     step2_head = ttk.Frame(step2, style="Card.TFrame")
@@ -465,13 +484,13 @@ def _build_cookies_dialog(
             "paste this snippet, and press Enter — it copies your cookies to the clipboard:"
         ),
         style="CardMuted.TLabel",
-        wraplength=620,
+        wraplength=640,
         justify="left",
-    ).pack(anchor="w", pady=(3, 6))
+    ).pack(anchor="w", pady=(2, 4))
 
     snippet_box = tk.Text(
         step2,
-        height=3,
+        height=2,
         wrap="char",
         font=("Consolas" if sys.platform.startswith("win") else "DejaVu Sans Mono", 8),
         relief="flat",
@@ -481,7 +500,7 @@ def _build_cookies_dialog(
         bg=BG_SUBTLE,
         fg=TEXT_PRIMARY,
         padx=8,
-        pady=6,
+        pady=5,
     )
     snippet_box.insert("1.0", COOKIE_EXPORT_JS)
     snippet_box.configure(state="disabled")
@@ -494,14 +513,14 @@ def _build_cookies_dialog(
             "export cookies as JSON or Netscape cookies.txt using a browser extension like Cookie-Editor."
         ),
         style="CardMuted.TLabel",
-        wraplength=620,
+        wraplength=640,
         justify="left",
-    ).pack(anchor="w", pady=(5, 0))
+    ).pack(anchor="w", pady=(4, 0))
 
-    # ---- Step 3: Paste or load cookies ----
+    # ---- Step 3: Paste or load cookies (fills remaining space between step 2 and footer) ----
     step3_outer = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
-    step3_outer.pack(fill="both", expand=True, pady=(0, 8))
-    step3 = ttk.Frame(step3_outer, style="Card.TFrame", padding=(12, 10))
+    step3_outer.pack(fill="both", expand=True)
+    step3 = ttk.Frame(step3_outer, style="Card.TFrame", padding=(12, 8))
     step3.pack(fill="both", expand=True)
 
     step3_head = ttk.Frame(step3, style="Card.TFrame")
@@ -585,13 +604,13 @@ def _build_cookies_dialog(
         step3,
         text="Accepts JSON dict, Cookie-Editor array, Netscape cookies.txt, or raw header string.",
         style="CardMuted.TLabel",
-    ).pack(anchor="w", pady=(3, 6))
+    ).pack(anchor="w", pady=(2, 4))
 
     text_wrap = ttk.Frame(step3, style="Card.TFrame")
     text_wrap.pack(fill="both", expand=True)
     paste_box = tk.Text(
         text_wrap,
-        height=5,
+        height=4,
         wrap="word",
         font=(app.font_family, 9),
         relief="flat",
@@ -618,24 +637,9 @@ def _build_cookies_dialog(
         font=(app.font_family, 8),
         justify="left",
         anchor="w",
-        wraplength=620,
+        wraplength=640,
     )
-    feedback_label.pack(fill="x", pady=(6, 0))
-
-    # Startup preference checkbox
-    show_startup_var = tk.BooleanVar(value=app.prefs.show_cookie_setup_on_launch)
-
-    def on_toggle_startup_pref() -> None:
-        app.prefs.show_cookie_setup_on_launch = bool(show_startup_var.get())
-        save_prefs(app.prefs, app.prefs_path)
-
-    ttk.Checkbutton(
-        container,
-        text="Show this setup guide on startup when no cookies are found",
-        variable=show_startup_var,
-        command=on_toggle_startup_pref,
-        style="App.TCheckbutton",
-    ).pack(anchor="w", pady=(0, 8))
+    feedback_label.pack(fill="x", pady=(5, 0))
 
     def on_save_pasted() -> None:
         raw = paste_box.get("1.0", "end").strip()
@@ -659,10 +663,7 @@ def _build_cookies_dialog(
             if on_saved is not None:
                 on_saved()
 
-    # Bottom action bar
-    actions = ttk.Frame(container, style="App.TFrame")
-    actions.pack(fill="x")
-
+    # Populate bottom action bar buttons
     verify_btn = ttk.Button(actions, text="Verify Online", style="Secondary.TButton")
 
     def on_verify() -> None:
@@ -715,11 +716,27 @@ def _build_cookies_dialog(
     )
 
     save_label = "Save & Continue" if (on_saved is not None or first_run) else "Save Cookies"
-    ttk.Button(actions, text=save_label, command=on_save_pasted, style="Primary.TButton").pack(side="right")
+    save_btn = ttk.Button(actions, text=save_label, command=on_save_pasted, style="Primary.TButton")
+    save_btn.pack(side="right")
     cancel_label = "Skip for Now" if first_run else "Close"
     ttk.Button(actions, text=cancel_label, command=_on_dialog_close, style="Secondary.TButton").pack(
         side="right", padx=(0, 8)
     )
+
+    # Auto-fit dialog to its natural content height (clamped to screen) and center over parent
+    dialog.update_idletasks()
+    screen_w = dialog.winfo_screenwidth()
+    screen_h = dialog.winfo_screenheight()
+    width = min(max(700, dialog.winfo_reqwidth()), max(600, screen_w - 60))
+    height = min(max(620, dialog.winfo_reqheight() + 12), max(520, screen_h - 80))
+    parent_x = app.root.winfo_rootx()
+    parent_y = app.root.winfo_rooty()
+    parent_w = max(app.root.winfo_width(), width)
+    parent_h = max(app.root.winfo_height(), height)
+    pos_x = max(20, min(parent_x + (parent_w - width) // 2, screen_w - width - 20))
+    pos_y = max(20, min(parent_y + (parent_h - height) // 2, screen_h - height - 40))
+    dialog.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+    dialog.minsize(min(600, width), min(520, height))
 
     return dialog
 
