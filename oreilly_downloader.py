@@ -889,22 +889,13 @@ def _make_driver():
     from selenium.webdriver.chrome.options import Options
 
     options = Options()
-    options.page_load_strategy = "eager"
     options.add_argument("--headless=new")
     options.add_argument("--disable-gpu")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-extensions")
-    options.add_argument("--disable-background-networking")
-    options.add_argument("--disable-default-apps")
-    options.add_argument("--disable-notifications")
-    options.add_argument("--disable-sync")
-    options.add_argument("--mute-audio")
-    options.add_argument("--no-first-run")
     options.add_argument("--run-all-compositor-stages-before-draw")
-    options.add_argument("--window-size=1280,2400")
-    options.add_argument(f"--user-agent={USER_AGENT}")
-    options.add_experimental_option("excludeSwitches", ["enable-logging"])
+    options.add_argument("--window-size=1280,4096")
 
     service = None
     if sys.platform.startswith("win"):
@@ -937,7 +928,8 @@ def _inject_cookies(
 
     Returns ``(injected_count, skipped_cookie_names)``.
     """
-    driver.get(f"{BASE_URL}/robots.txt")
+    driver.get(BASE_URL)
+    time.sleep(1.0)
     injected = 0
     skipped: list[str] = []
     for name, value in cookies.items():
@@ -1081,8 +1073,8 @@ def _render_single_chapter(
         )
     loaded = _wait_for_chapter_content(driver, timeout)
     if not loaded:
-        # Short grace period for sparse chapters (e.g. cover pages / title sheets)
-        time.sleep(2.0)
+        # Grace period for sparse or slow-hydrating SPA chapters (matches oreilly2pdf)
+        time.sleep(5.0)
 
     current_url = (driver.current_url or "").lower()
     if "/login" in current_url or "signin" in current_url:
@@ -1100,6 +1092,7 @@ def _render_single_chapter(
         raise RuntimeError(msg)
 
     driver.execute_script(RESOLVE_AND_RELOAD_IMAGES_JS)
+    time.sleep(0.3)
     driver.execute_script(REMOVE_RESIDUAL_OVERLAYS_JS)
 
     pdf_bytes = _print_to_pdf(driver)
