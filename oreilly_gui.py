@@ -1894,6 +1894,9 @@ class OreillyDownloaderApp:
                     )
                 )
 
+            def on_log(msg: str) -> None:
+                self._ui_events.put(("log_message", {"message": msg}))
+
             pdf_paths, render_stats = od.render_chapters(
                 book,
                 cookies,
@@ -1905,6 +1908,7 @@ class OreillyDownloaderApp:
                 page_size=settings.page_size,
                 margin=settings.margin,
                 on_chapter_event=on_chapter_event,
+                on_log=on_log,
                 stop_event=self._stop_event,
             )
 
@@ -1918,6 +1922,8 @@ class OreillyDownloaderApp:
                             "status": "partial",
                             "error": f"{len(render_stats.failures)} chapter(s) failed: {first_err}",
                             "failed": len(render_stats.failures),
+                            "rendered": render_stats.rendered,
+                            "cached": render_stats.cached,
                             "elapsed": time.monotonic() - t0,
                         },
                     )
@@ -1932,6 +1938,8 @@ class OreillyDownloaderApp:
                             "item_id": item.item_id,
                             "status": "stopped",
                             "error": "",
+                            "rendered": render_stats.rendered,
+                            "cached": render_stats.cached,
                             "elapsed": time.monotonic() - t0,
                         },
                     )
@@ -2031,6 +2039,12 @@ class OreillyDownloaderApp:
             self._update_controls()
             return
 
+        if kind == "log_message":
+            msg = str(payload.get("message", "")).strip()
+            if msg:
+                self._append_log(msg)
+            return
+
         item = self._items_by_id.get(payload.get("item_id", ""))
         if item is None:
             return
@@ -2066,12 +2080,17 @@ class OreillyDownloaderApp:
 
         elif kind == "chapter_event":
             idx = payload["index"]
+            ev_status = payload["status"]
+            ev_detail = payload["detail"]
             if 0 <= idx < len(item.chapters):
                 ch = item.chapters[idx]
-                ch.status = payload["status"]
-                ch.detail = payload["detail"]
+                ch.status = ev_status
+                ch.detail = ev_detail
                 if self._selected_item_id == item.item_id:
                     self._update_single_chapter_row(ch)
+            if ev_status in ("retrying", "failed") and ev_detail:
+                label = "FAILED" if ev_status == "failed" else "RETRY"
+                self._append_log(f"  [Ch {idx + 1}] {label}: {payload['title']} — {ev_detail}")
             item.completed_chapters = payload["completed"]
             item.cached_chapters = payload["cached"]
             item.failed_chapters = payload["failed"]
@@ -2102,9 +2121,19 @@ class OreillyDownloaderApp:
             elif item.status == "partial":
                 item.error_message = payload.get("error", "")
                 item.failed_chapters = payload.get("failed", item.failed_chapters)
-                self._append_log(f"Partial: {item.display_title} — {item.error_message}")
+                rendered = payload.get("rendered", 0)
+                cached = payload.get("cached", 0)
+                self._append_log(
+                    f"Partial: {item.display_title} (rendered={rendered}, cached={cached}, "
+                    f"failed={item.failed_chapters}) — {item.error_message}"
+                )
             elif item.status == "stopped":
-                self._append_log(f"Stopped: {item.display_title} (completed chapters cached for resume).")
+                rendered = payload.get("rendered", 0)
+                cached = payload.get("cached", 0)
+                self._append_log(
+                    f"Stopped: {item.display_title} (rendered={rendered}, cached={cached}; "
+                    "completed chapters cached for resume)."
+                )
             else:
                 item.error_message = payload.get("error", "Unknown error")
                 self._append_log(f"Error: {item.display_title} — {item.error_message}")
