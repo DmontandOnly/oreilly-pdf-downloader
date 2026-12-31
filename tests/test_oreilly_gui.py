@@ -131,7 +131,13 @@ class TestCoreDownloaderHooks(unittest.TestCase):
                 book, output_dir=out_dir, no_subfolder=True, keep_chapters=False
             )
             self.assertEqual(flat_pdf, (out_dir / "Designing Data - Apps.pdf").resolve())
-            self.assertEqual(flat_cache, (out_dir / ".oreilly_cache" / book.book_id).resolve())
+            self.assertEqual(flat_cache, (out_dir / ".oreilly_cache" / "Designing Data - Apps").resolve())
+
+            flat_kept_pdf, flat_kept_chapters = od.resolve_book_output_paths(
+                book, output_dir=out_dir, no_subfolder=True, keep_chapters=True
+            )
+            self.assertEqual(flat_kept_pdf, (out_dir / "Designing Data - Apps.pdf").resolve())
+            self.assertEqual(flat_kept_chapters, (out_dir / "Designing Data - Apps (chapters)").resolve())
 
             sub_pdf, sub_chapters = od.resolve_book_output_paths(
                 book, output_dir=out_dir, no_subfolder=False, keep_chapters=True

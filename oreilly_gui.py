@@ -1141,6 +1141,23 @@ class OreillyDownloaderApp:
         )
         self.options_toggle_btn.pack(side="left")
 
+        # Row C: Output mode (always consolidated PDF, optional individual chapter PDFs)
+        mode_row = ttk.Frame(card_inner, style="Card.TFrame")
+        mode_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(mode_row, text="Output", style="CardLabelBold.TLabel", width=13).pack(side="left")
+        ttk.Checkbutton(
+            mode_row,
+            text="Also save individual chapter PDFs",
+            variable=self.keep_chapters_var,
+            style="Card.TCheckbutton",
+            command=self._sync_prefs_from_ui,
+        ).pack(side="left", padx=(0, 12))
+        ttk.Label(
+            mode_row,
+            text="Combines all pages into one PDF named by book title (temp cache auto-deletes when done).",
+            style="CardMuted.TLabel",
+        ).pack(side="left")
+
         # Collapsible Options Panel (hidden by default)
         self.options_frame = ttk.Frame(card_inner, style="Card.TFrame", padding=(0, 10, 0, 0))
         ttk.Separator(self.options_frame, orient="horizontal").pack(fill="x", pady=(0, 10))
@@ -1174,13 +1191,6 @@ class OreillyDownloaderApp:
             opt_row2,
             text="Put each book in its own folder",
             variable=self.create_subfolder_var,
-            style="Card.TCheckbutton",
-            command=self._sync_prefs_from_ui,
-        ).pack(side="left", padx=(0, 16))
-        ttk.Checkbutton(
-            opt_row2,
-            text="Keep chapter PDFs",
-            variable=self.keep_chapters_var,
             style="Card.TCheckbutton",
             command=self._sync_prefs_from_ui,
         ).pack(side="left", padx=(0, 16))
@@ -2073,7 +2083,10 @@ class OreillyDownloaderApp:
             item.failed_chapters = 0
             item.status = "rendering"
             self._update_queue_row(item)
-            self._append_log(f"Rendering '{item.title}' ({item.total_chapters} chapters) → {item.output_path.name}")
+            self._append_log(
+                f"Rendering '{item.title}' ({item.total_chapters} chapters) — "
+                f"will merge into one PDF: {item.output_path.name}"
+            )
             if self._selected_item_id == item.item_id:
                 self._refresh_chapters_view()
             self._update_controls()
@@ -2100,7 +2113,8 @@ class OreillyDownloaderApp:
         elif kind == "book_merging":
             item.status = "merging"
             self._update_queue_row(item)
-            self.status_summary_var.set(f"Merging {item.pdf_filename}…")
+            self.status_summary_var.set(f"Merging into {item.pdf_filename}…")
+            self._append_log(f"Combining {item.total_chapters} chapters into {item.pdf_filename}…")
             self.progress_bar.configure(value=99.0)
 
         elif kind == "book_done":
