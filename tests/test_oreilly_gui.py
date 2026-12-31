@@ -316,6 +316,62 @@ class TestCoreDownloaderHooks(unittest.TestCase):
             gui.save_prefs(prefs, prefs_file)
             self.assertFalse(gui.load_prefs(prefs_file).show_cookie_setup_on_launch)
 
+    def test_diagnose_missing_article_cases(self) -> None:
+        login_drv = mock.MagicMock()
+        login_drv.execute_script.return_value = {
+            "url": "https://learning.oreilly.com/member/login/",
+            "title": "Sign In - O'Reilly",
+            "text": "Sign in to O'Reilly Learning",
+        }
+        msg, fatal = od._diagnose_missing_article(login_drv)
+        self.assertTrue(fatal)
+        self.assertIn("login", msg.lower())
+
+        cf_drv = mock.MagicMock()
+        cf_drv.execute_script.return_value = {
+            "url": "https://learning.oreilly.com/library/view/-/9781787121072/ch01.html",
+            "title": "Just a moment...",
+            "text": "Verify you are human",
+        }
+        msg, fatal = od._diagnose_missing_article(cf_drv)
+        self.assertTrue(fatal)
+        self.assertIn("verification", msg.lower())
+
+        unknown_drv = mock.MagicMock()
+        unknown_drv.execute_script.return_value = {
+            "url": "https://learning.oreilly.com/library/view/-/9781787121072/ch01.html",
+            "title": "Arduino Book",
+            "text": "Unexpected container",
+        }
+        msg, fatal = od._diagnose_missing_article(unknown_drv)
+        self.assertFalse(fatal)
+        self.assertIn("Arduino Book", msg)
+        self.assertIn("Unexpected container", msg)
+
+    def test_inject_cookies_reports_counts_and_skips(self) -> None:
+        logs: list[str] = []
+        fake_driver = mock.MagicMock()
+
+        def add_cookie_side_effect(payload: dict) -> None:
+            if payload["name"] == "bad_cookie":
+                raise RuntimeError("invalid cookie domain")
+
+        fake_driver.add_cookie.side_effect = add_cookie_side_effect
+        injected, skipped = od._inject_cookies(
+            fake_driver,
+            {"good": "1", "bad_cookie": "2"},
+            on_log=logs.append,
+        )
+        self.assertEqual(injected, 1)
+        self.assertEqual(skipped, ["bad_cookie"])
+        self.assertTrue(any("1/2" in line and "bad_cookie" in line for line in logs))
+
+    def test_find_article_js_used_across_scripts(self) -> None:
+        cleanup_js = od.build_cleanup_js("9781787121072", ["ch01.html"])
+        self.assertIn("findArticle()", cleanup_js)
+        self.assertIn("#sbo-rt-content", cleanup_js)
+        self.assertIn("findArticle()", od.SCROLL_AND_WAIT_IMAGES_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

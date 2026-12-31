@@ -597,9 +597,31 @@ def fetch_book(book_id: str, session: requests.Session) -> BookMeta:
 # Headless Chrome JS & rendering
 # ---------------------------------------------------------------------------
 
-SCROLL_AND_WAIT_IMAGES_JS = """
+FIND_ARTICLE_JS = """
+function findArticle() {
+    const selectors = [
+        '#content-panel > section > article',
+        '#content-panel article',
+        '#sbo-rt-content',
+        'main article',
+        '[role="main"] article',
+        'article',
+    ];
+    for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        const text = (el.textContent || '').trim();
+        if (sel !== 'article' || text.length > 0 || el.querySelector('img, pre, h1, h2, table, section')) {
+            return el;
+        }
+    }
+    return null;
+}
+"""
+
+SCROLL_AND_WAIT_IMAGES_JS = FIND_ARTICLE_JS + """
 return await new Promise((resolve) => {
-    const article = document.querySelector('#content-panel > section > article');
+    const article = findArticle();
     const scope = article || document;
     const imgs = scope.querySelectorAll('img');
     imgs.forEach(img => {
@@ -768,8 +790,9 @@ def build_cleanup_js(
     const bookId = {book_id_js};
     const knownFiles = {filenames_js};
     const printCss = {css_js};
+    {FIND_ARTICLE_JS}
 
-    const content = document.querySelector('#content-panel > section > article');
+    const content = findArticle();
     if (!content) return false;
 
     // Resolve relative media URLs to absolute before detaching from the DOM
@@ -883,8 +906,16 @@ def _make_driver():
     options.add_argument(f"--user-agent={USER_AGENT}")
     options.add_experimental_option("excludeSwitches", ["enable-logging"])
 
+    service = None
+    if sys.platform.startswith("win"):
+        import subprocess
+        from selenium.webdriver.chrome.service import Service
+
+        service = Service()
+        service.creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
     try:
-        driver = webdriver.Chrome(options=options)
+        driver = webdriver.Chrome(service=service, options=options) if service is not None else webdriver.Chrome(options=options)
     except Exception as exc:
         raise DownloaderError(
             f"Failed to start headless Chrome: {exc}\n"
@@ -895,10 +926,20 @@ def _make_driver():
     return driver
 
 
-def _inject_cookies(driver, cookies: dict[str, str], *, verbose: bool = False) -> None:
-    """Navigate to O'Reilly origin and inject session cookies."""
+def _inject_cookies(
+    driver,
+    cookies: dict[str, str],
+    *,
+    verbose: bool = False,
+    on_log: Callable[[str], None] | None = None,
+) -> tuple[int, list[str]]:
+    """Navigate to O'Reilly origin and inject session cookies.
+
+    Returns ``(injected_count, skipped_cookie_names)``.
+    """
     driver.get(f"{BASE_URL}/robots.txt")
     injected = 0
+    skipped: list[str] = []
     for name, value in cookies.items():
         if not name:
             continue
@@ -912,33 +953,94 @@ def _inject_cookies(driver, cookies: dict[str, str], *, verbose: bool = False) -
                 driver.add_cookie({"name": name, "value": value, "path": "/"})
                 injected += 1
             except Exception:
+                skipped.append(name)
                 if verbose:
                     print(f"  [warn] Skipped cookie {name!r}: {exc}", file=sys.stderr)
+    if on_log is not None:
+        if skipped:
+            on_log(
+                f"Chrome worker injected {injected}/{len(cookies)} cookie(s); "
+                f"skipped: {', '.join(skipped[:8])}"
+            )
+        else:
+            on_log(f"Chrome worker ready (injected {injected}/{len(cookies)} cookie(s)).")
     if injected == 0:
         raise DownloaderError("Failed to inject any cookies into Chrome.")
+    return injected, skipped
 
 
 def _wait_for_chapter_content(driver, timeout: float) -> bool:
     """Wait until the O'Reilly SPA renders real chapter content inside the article."""
     from selenium.webdriver.support.ui import WebDriverWait
 
+    wait_js = FIND_ARTICLE_JS + """
+        const a = findArticle();
+        if (!a) return false;
+        const text = (a.textContent || '').trim();
+        if (!text || text.includes('Hang tight')) return false;
+        return a.querySelectorAll('p').length > 2
+            || a.querySelectorAll('section, img, pre, h1, h2, table').length > 0
+            || text.length > 80;
+    """
     try:
-        WebDriverWait(driver, timeout).until(
-            lambda d: d.execute_script(
-                """
-                const a = document.querySelector('#content-panel > section > article');
-                if (!a) return false;
-                const text = (a.textContent || '').trim();
-                if (!text || text.includes('Hang tight')) return false;
-                return a.querySelectorAll('p').length > 2
-                    || a.querySelectorAll('section, img, pre, h1, h2, table').length > 0
-                    || text.length > 80;
-                """
-            )
-        )
+        WebDriverWait(driver, timeout).until(lambda d: d.execute_script(wait_js))
         return True
     except Exception:
         return False
+
+
+def _diagnose_missing_article(driver) -> tuple[str, bool]:
+    """Inspect the active page when no article element is found.
+
+    Returns ``(message, is_fatal)`` so login/access/challenge pages fail fast
+    with actionable context instead of retrying every chapter blindly.
+    """
+    url = ""
+    title = ""
+    snippet = ""
+    try:
+        info = driver.execute_script(
+            """
+            return {
+                url: String(location.href || ''),
+                title: String(document.title || ''),
+                text: String((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 180)
+            };
+            """
+        ) or {}
+        url = str(info.get("url", ""))
+        title = str(info.get("title", ""))
+        snippet = str(info.get("text", ""))
+    except Exception:
+        url = str(getattr(driver, "current_url", "") or "")
+
+    combined = f"{url} {title} {snippet}".lower()
+    if any(tok in combined for tok in ("/login", "signin", "sign in to o'reilly", "log in to o'reilly", "member sign in")):
+        return (
+            "Redirected to O'Reilly login page. Your session cookies expired or are missing HttpOnly auth cookies "
+            f"(title={title!r}, url={url}). Refresh cookies and retry.",
+            True,
+        )
+    if any(tok in combined for tok in ("verify you are human", "just a moment", "attention required", "access denied", "cloudflare")):
+        return (
+            "O'Reilly returned a verification/access-denied page to headless Chrome "
+            f"(title={title!r}, url={url}). Wait a bit, try --workers 1, or check access in your browser.",
+            True,
+        )
+    if any(tok in combined for tok in ("start your free trial", "subscribe to continue", "upgrade your plan")):
+        return (
+            f"O'Reilly showed a subscription/paywall page (title={title!r}, url={url}). "
+            "Verify your cookies belong to an active subscription with access to this book.",
+            True,
+        )
+
+    details = f"url={url!r}, title={title!r}"
+    if snippet:
+        details += f", text={snippet[:120]!r}"
+    return (
+        f"Chapter content element not found ({details}).",
+        False,
+    )
 
 
 def _print_to_pdf(driver) -> bytes:
@@ -992,9 +1094,10 @@ def _render_single_chapter(
     driver.execute_script(SCROLL_AND_WAIT_IMAGES_JS)
     found_article = driver.execute_script(cleanup_js)
     if not found_article:
-        raise RuntimeError(
-            "Chapter content element not found (session may have expired or page blocked)."
-        )
+        msg, is_fatal = _diagnose_missing_article(driver)
+        if is_fatal:
+            raise DownloaderError(msg)
+        raise RuntimeError(msg)
 
     driver.execute_script(RESOLVE_AND_RELOAD_IMAGES_JS)
     driver.execute_script(REMOVE_RESIDUAL_OVERLAYS_JS)
@@ -1019,6 +1122,7 @@ def render_chapters(
     verbose: bool = False,
     on_progress: Callable[[RenderStats, Chapter, str], None] | None = None,
     on_chapter_event: Callable[[RenderStats, int, Chapter, str, str], None] | None = None,
+    on_log: Callable[[str], None] | None = None,
     stop_event: threading.Event | None = None,
 ) -> tuple[list[Path], RenderStats]:
     """Render all chapters in parallel with reusable Chrome workers and resume caching."""
@@ -1098,7 +1202,7 @@ def render_chapters(
                             driver = _make_driver()
                             with driver_lock:
                                 active_drivers.append(driver)
-                            _inject_cookies(driver, cookies, verbose=verbose)
+                            _inject_cookies(driver, cookies, verbose=verbose, on_log=on_log)
                         _render_single_chapter(driver, chapter, cleanup_js, timeout, target)
                         success = True
                         break
