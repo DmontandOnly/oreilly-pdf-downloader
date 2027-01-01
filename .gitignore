@@ -4,15 +4,19 @@
 
 # Explicitly allow only repository source code, tests, launcher, and docs
 !/.gitignore
+!/AGENTS.md
+!/PLAN.md
 !/README.md
 !/DISCLAIMER.md
 !/LICENSE
 !/requirements.txt
 !/cookies.example.json
 !/oreilly_downloader.py
+!/file_converter.py
 !/download_oreilly.bat
 !/tests/
 !/tests/test_oreilly_downloader.py
+!/tests/test_file_converter.py
 
 # Explicitly re-ignore sensitive/generated files even if matched anywhere
 cookies.json
