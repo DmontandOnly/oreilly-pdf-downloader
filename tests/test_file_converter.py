@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -349,6 +349,138 @@ class TestMergeAndCLI(unittest.TestCase):
             code = oreilly_downloader.main(["--convert", "notes.txt"])
         self.assertEqual(code, 1)
         self.assertIn("-o/--output", stderr.getvalue())
+
+
+class TestPdfHtmlAndSpreadsheetConversion(unittest.TestCase):
+    def test_pdf_passthrough_merges_and_overwrites_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing_pdf = root / "existing.pdf"
+            _make_sample_pdf(existing_pdf, pages=2)
+            note = root / "cover.txt"
+            note.write_text("Cover page", encoding="utf-8")
+            out = root / "merged.pdf"
+
+            stats = file_converter.convert_files_to_pdf([note, existing_pdf], out)
+            self.assertEqual(stats.page_count, 3)
+            self.assertEqual(len(PdfReader(str(out)).pages), 3)
+
+            # Overwriting the input PDF itself with --force works atomically
+            stats2 = file_converter.convert_files_to_pdf([existing_pdf, note], existing_pdf, force=True)
+            self.assertEqual(stats2.page_count, 3)
+            self.assertEqual(len(PdfReader(str(existing_pdf)).pages), 3)
+
+    def test_corrupt_and_encrypted_pdf_raise_converter_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "bad.pdf"
+            bad.write_bytes(b"not a pdf")
+            with self.assertRaisesRegex(file_converter.ConverterError, "Corrupt"):
+                file_converter.add_pdf(bad, root / "out.pdf")
+
+            enc = root / "secret.pdf"
+            writer = PdfWriter()
+            writer.add_blank_page(width=612, height=792)
+            writer.encrypt("pw123")
+            with enc.open("wb") as fh:
+                writer.write(fh)
+            writer.close()
+            with self.assertRaisesRegex(file_converter.ConverterError, "encrypted"):
+                file_converter.add_pdf(enc, root / "out.pdf")
+
+    def test_html_mocked_chrome_cdp_success_and_errors(self) -> None:
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            html = root / "page.html"
+            html.write_text("<html><body><h1>Hello HTML</h1></body></html>", encoding="utf-8")
+            rendered_src = root / "rendered_src.pdf"
+            _make_sample_pdf(rendered_src, pages=2)
+            pdf_b64 = base64.b64encode(rendered_src.read_bytes()).decode("ascii")
+
+            fake_driver = MagicMock()
+            fake_driver.execute_script.return_value = "complete"
+            fake_driver.execute_cdp_cmd.return_value = {"data": pdf_b64}
+
+            out_pdf = root / "page.pdf"
+            with patch("file_converter._create_html_driver", return_value=fake_driver):
+                pages = file_converter.add_html(html, out_pdf)
+
+            self.assertEqual(pages, 2)
+            self.assertEqual(len(PdfReader(str(out_pdf)).pages), 2)
+            fake_driver.quit.assert_called_once()
+            cdp_cmd, cdp_args = fake_driver.execute_cdp_cmd.call_args.args
+            self.assertEqual(cdp_cmd, "Page.printToPDF")
+            self.assertTrue(cdp_args["printBackground"])
+
+            # Missing Chrome error
+            with patch("file_converter._create_html_driver", side_effect=RuntimeError("no chrome")):
+                with self.assertRaisesRegex(file_converter.ConverterError, "Chrome"):
+                    file_converter.add_html(html, root / "fail.pdf")
+
+    def test_csv_and_tsv_tables_and_auto_landscape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "data.csv"
+            csv_path.write_text(
+                "Name,City,Score\nAlice,Seattle,98\nBob,Austin,91\nCafé,Zürich,100\n",
+                encoding="utf-8",
+            )
+            csv_pdf = root / "data.pdf"
+            pages = file_converter.add_spreadsheet_text(csv_path, csv_pdf)
+            self.assertEqual(pages, 1)
+            extracted = PdfReader(str(csv_pdf)).pages[0].extract_text()
+            self.assertIn("Alice", extracted)
+            self.assertIn("Café", extracted)
+
+            # Wide TSV (6+ columns) auto-switches to landscape
+            tsv_path = root / "wide.tsv"
+            tsv_path.write_text(
+                "C1\tC2\tC3\tC4\tC5\tC6\n1\t2\t3\t4\t5\t6\n",
+                encoding="utf-8",
+            )
+            tsv_pdf = root / "wide.pdf"
+            self.assertEqual(file_converter.add_spreadsheet_text(tsv_path, tsv_pdf), 1)
+            box = PdfReader(str(tsv_pdf)).pages[0].mediabox
+            self.assertGreater(float(box.width), float(box.height))
+
+    def test_csv_bad_inputs_raise_converter_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "bad.csv"
+            bad.write_bytes(b"a,caf\xe9")
+            with self.assertRaisesRegex(file_converter.ConverterError, "UTF-8"):
+                file_converter.add_spreadsheet_text(bad, root / "out.pdf")
+
+            empty = root / "blank.csv"
+            empty.write_text(" , \n", encoding="utf-8")
+            with self.assertRaisesRegex(file_converter.ConverterError, "no data rows"):
+                file_converter.add_spreadsheet_text(empty, root / "out.pdf")
+
+    def test_office_spreadsheets_route_through_libreoffice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for ext in (".xlsx", ".xls", ".ods"):
+                with self.subTest(ext=ext):
+                    sheet = root / f"book{ext}"
+                    sheet.write_bytes(b"fake office bytes")
+                    out_pdf = root / f"book_{ext.lstrip('.')}.pdf"
+
+                    def fake_run(cmd, capture_output, text, timeout, check):
+                        outdir = Path(cmd[cmd.index("--outdir") + 1])
+                        _make_sample_pdf(outdir / f"{sheet.stem}.pdf", pages=1)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                    with (
+                        patch("file_converter.find_libreoffice", return_value=Path("/usr/bin/soffice")),
+                        patch("file_converter.subprocess.run", side_effect=fake_run),
+                    ):
+                        stats = file_converter.convert_files_to_pdf([sheet], out_pdf)
+                    self.assertEqual(stats.page_count, 1)
+
+            self.assertTrue(file_converter.has_office_inputs([Path("a.xlsx")]))
+            self.assertFalse(file_converter.has_office_inputs([Path("a.csv"), Path("b.html"), Path("c.pdf")]))
 
 
 if __name__ == "__main__":

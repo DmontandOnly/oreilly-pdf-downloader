@@ -324,7 +324,25 @@ def _choose_ui_font() -> str:
 
 def converter_supported_extensions() -> tuple[str, ...]:
     """Return sorted supported input extensions for local file-to-PDF conversion."""
-    return (".bmp", ".docx", ".gif", ".jpeg", ".jpg", ".md", ".png", ".tiff", ".txt")
+    return (
+        ".bmp",
+        ".csv",
+        ".docx",
+        ".gif",
+        ".htm",
+        ".html",
+        ".jpeg",
+        ".jpg",
+        ".md",
+        ".ods",
+        ".pdf",
+        ".png",
+        ".tiff",
+        ".tsv",
+        ".txt",
+        ".xls",
+        ".xlsx",
+    )
 
 
 def add_unique_paths(existing: list[Path], new_paths: list[Path]) -> tuple[list[Path], int]:
@@ -888,8 +906,8 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
     ttk.Label(
         container,
         text=(
-            "Merge .txt, .md, .docx, and image files (.png, .jpg, .jpeg, .bmp, .gif, .tiff) "
-            "into one PDF. No O'Reilly cookies required."
+            "Merge PDF, HTML, text/Markdown, spreadsheets (.csv/.tsv/.xlsx/.xls/.ods), .docx, "
+            "and images into one PDF. No O'Reilly cookies required."
         ),
         style="Muted.TLabel",
         wraplength=650,
@@ -903,8 +921,8 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
     tk.Label(
         lo_banner_inner,
         text=(
-            "LibreOffice is not installed — it is only required for .docx files.\n"
-            f"No download needed for: {fc.format_non_docx_extensions()}"
+            f"LibreOffice is not installed — only needed for Office files ({fc.format_office_extensions()}).\n"
+            f"No download needed for: {fc.format_non_office_extensions()}"
         ),
         bg="#FFFBEB",
         fg="#92400E",
@@ -974,10 +992,10 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
         if not converting["active"] and not installing["active"]:
             if count == 0:
                 status_var.set("Add one or more files to merge into a PDF.")
-            elif fc.has_docx_inputs(file_paths) and fc.find_libreoffice() is None:
+            elif fc.has_office_inputs(file_paths) and fc.find_libreoffice() is None:
                 status_var.set(
-                    f"{count} file(s) added. Note: .docx requires LibreOffice "
-                    f"(no download needed for {fc.format_non_docx_extensions()})."
+                    f"{count} file(s) added. Note: {fc.format_office_extensions()} require LibreOffice "
+                    f"(no download needed for {fc.format_non_office_extensions()})."
                 )
             else:
                 status_var.set(f"{count} file(s) ready to convert.")
@@ -989,7 +1007,10 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
             title="Select files to convert",
             filetypes=[
                 ("Supported files", exts),
+                ("PDF files", "*.pdf"),
+                ("HTML files", "*.html *.htm"),
                 ("Text & Markdown", "*.txt *.md"),
+                ("Spreadsheets", "*.csv *.tsv *.xlsx *.xls *.ods"),
                 ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.tiff"),
                 ("Word Documents", "*.docx"),
                 ("All files", "*.*"),
@@ -1000,7 +1021,7 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
         updated, skipped = add_unique_paths(file_paths, [Path(p) for p in chosen])
         file_paths[:] = updated
         _refresh_list(len(file_paths) - 1 if file_paths else None)
-        if skipped and not (fc.has_docx_inputs(file_paths) and fc.find_libreoffice() is None):
+        if skipped and not (fc.has_office_inputs(file_paths) and fc.find_libreoffice() is None):
             status_var.set(f"{len(file_paths)} file(s) ready ({skipped} duplicate skipped).")
 
     def on_move(delta: int) -> None:
@@ -1036,7 +1057,10 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
 
     ttk.Label(
         files_inner,
-        text="Each file starts on a new page. .txt/.md must be UTF-8; .docx requires LibreOffice installed.",
+        text=(
+            "Each file starts on a new page. .html/.htm uses Chrome; "
+            f"{fc.format_office_extensions()} require LibreOffice."
+        ),
         style="CardMuted.TLabel",
     ).pack(anchor="w", pady=(6, 0))
 
@@ -1237,15 +1261,16 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
             messagebox.showwarning("No Files Selected", "Add at least one file to convert.", parent=dialog)
             return
 
-        if fc.has_docx_inputs(file_paths) and fc.find_libreoffice() is None:
+        if fc.has_office_inputs(file_paths) and fc.find_libreoffice() is None:
             should_install = messagebox.askyesno(
-                "LibreOffice Required for .docx",
+                "LibreOffice Required for Office Files",
                 (
-                    "One or more selected files are .docx documents.\n\n"
-                    "LibreOffice is required to convert .docx files to PDF while keeping "
+                    f"One or more selected files are Office documents/spreadsheets "
+                    f"({fc.format_office_extensions()}).\n\n"
+                    "LibreOffice is required to convert them to PDF while preserving "
                     "their formatting and layout.\n\n"
-                    "These file types work without downloading anything:\n"
-                    f"  {fc.format_non_docx_extensions()}\n\n"
+                    "These file types work without downloading LibreOffice:\n"
+                    f"  {fc.format_non_office_extensions()}\n\n"
                     "Would you like the app to install LibreOffice for you now?"
                 ),
                 parent=dialog,
@@ -1254,8 +1279,8 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
                 _start_libreoffice_install(auto_convert=True)
             else:
                 status_var.set(
-                    "Conversion cancelled — LibreOffice is needed for .docx "
-                    f"(no download needed for {fc.format_non_docx_extensions()})."
+                    f"Conversion cancelled — LibreOffice is needed for {fc.format_office_extensions()} "
+                    f"(no download needed for {fc.format_non_office_extensions()})."
                 )
             return
 

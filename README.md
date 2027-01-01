@@ -108,7 +108,7 @@ The desktop interface gives you:
 - **Guided cookie setup**: on first run (or whenever cookies are missing), walks you step by step through signing in, copying cookies from DevTools with a one-click snippet button, pasting from clipboard, verifying online, or clearing them manually.
 - **Automatic cookie cleanup**: clears in-memory session cookies, Chrome storage, and saved cookie files when the queue completes or when you close the app (toggleable in **Options ▾**).
 - **Clean defaults**: workers, page size, margin, subfolder, and link options are tucked behind **Options ▾**.
-- **Local file-to-PDF converter**: click **Convert Files…** in the top bar to merge `.txt`, `.md`, `.docx`, and image files into one PDF without needing cookies.
+- **Local file-to-PDF converter**: click **Convert Files…** in the top bar to merge PDF, HTML, `.txt`, `.md`, spreadsheets (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.ods`), `.docx`, and image files into one PDF without needing cookies.
 
 ### Option 3: Windows Interactive CLI Launcher
 
@@ -147,17 +147,17 @@ python oreilly_downloader.py --batch books.txt --workers 2
 
 ### Converting Local Files to PDF (`--convert`)
 
-Convert local `.txt`, `.md` (plain text), `.docx` (requires LibreOffice), and image files (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.gif`, `.tiff`) into one merged PDF in argument order (no cookies required):
+Convert local PDF (passthrough), HTML (`.html`, `.htm` via headless Chrome), `.txt`, `.md` (plain text), spreadsheets (`.csv`, `.tsv` via built-in table renderer; `.xlsx`, `.xls`, `.ods` via LibreOffice), `.docx` (via LibreOffice), and image files (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.gif`, `.tiff`) into one merged PDF in argument order (no cookies required):
 
 ```bash
 # Integrated flag
-python oreilly_downloader.py --convert notes.txt photo.jpg report.docx -o out.pdf
+python oreilly_downloader.py --convert notes.txt sheet.csv page.html existing.pdf -o out.pdf
 
 # Standalone module
 python file_converter.py notes.txt photo.jpg report.docx -o out.pdf --force --page-size a4
 ```
 
-Each input starts on a new page. Text must be UTF-8 and uses a Unicode TTF font (override with `--font <path.ttf>`); missing glyphs fail with a clear error. Images preserve aspect ratio and apply EXIF rotation, with one page per frame for multi-frame GIF/TIFF files. Existing output files are not overwritten without `--force`.
+Each input starts on a new page. Text/CSV/TSV must be UTF-8 and use a Unicode TTF font (override with `--font <path.ttf>`); missing glyphs fail with a clear error. Wide CSV/TSV tables (6+ columns) auto-switch to landscape. Images preserve aspect ratio and apply EXIF rotation, with one page per frame for multi-frame GIF/TIFF files. Existing output files are not overwritten without `--force`.
 
 Resume an interrupted download:
 - Just **re-run the exact same command**. Completed chapters cached in `.oreilly_cache/<book_id>/` (or `<Book Title>/chapters/` with `--keep-chapters`) are automatically validated and reused.
