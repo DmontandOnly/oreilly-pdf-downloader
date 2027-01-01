@@ -24,7 +24,9 @@ from pypdf import PdfReader, PdfWriter
 TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff"})
 DOCX_EXTENSIONS = frozenset({".docx"})
+NON_DOCX_EXTENSIONS = tuple(sorted(TEXT_EXTENSIONS | IMAGE_EXTENSIONS))
 SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | IMAGE_EXTENSIONS | DOCX_EXTENSIONS
+LIBREOFFICE_DOWNLOAD_URL = "https://www.libreoffice.org/download/"
 
 PAGE_SIZE_PRESETS_PT: dict[str, tuple[float, float]] = {
     "letter": (612.0, 792.0),
@@ -152,6 +154,97 @@ def validate_font_coverage(text: str, font_path: Path) -> None:
             f"Font '{font_path.name}' is missing required glyph(s): {', '.join(missing)}. "
             "Pass a font with broader Unicode coverage via --font."
         )
+
+
+def format_non_docx_extensions() -> str:
+    """Return a readable list of supported extensions that do not require LibreOffice."""
+    return ", ".join(NON_DOCX_EXTENSIONS)
+
+
+def has_docx_inputs(paths: Sequence[Path]) -> bool:
+    """Return True when any path in ``paths`` is a ``.docx`` file."""
+    return any(Path(p).suffix.lower() in DOCX_EXTENSIONS for p in paths)
+
+
+def libreoffice_install_command() -> list[str] | None:
+    """Return the platform package-manager command to install LibreOffice, if available."""
+    if sys.platform.startswith("win") and shutil.which("winget"):
+        return [
+            "winget",
+            "install",
+            "--id",
+            "TheDocumentFoundation.LibreOffice",
+            "-e",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ]
+    if sys.platform == "darwin" and shutil.which("brew"):
+        return ["brew", "install", "--cask", "libreoffice"]
+    return None
+
+
+def missing_libreoffice_message() -> str:
+    """Build an actionable error explaining that LibreOffice is only needed for ``.docx``."""
+    no_download = format_non_docx_extensions()
+    install_cmd = libreoffice_install_command()
+    if install_cmd is not None:
+        install_hint = f"Install it with: {' '.join(install_cmd)}"
+    else:
+        install_hint = f"Download and install it from: {LIBREOFFICE_DOWNLOAD_URL}"
+    return (
+        "LibreOffice is required to convert .docx files to PDF (to preserve document layout), "
+        "but 'soffice' was not found on PATH or in standard install locations.\n"
+        f"File types that do NOT require LibreOffice: {no_download}.\n"
+        f"{install_hint}"
+    )
+
+
+def install_libreoffice(*, timeout: float = 600.0) -> Path:
+    """Install LibreOffice using the platform package manager and return ``soffice`` path."""
+    existing = find_libreoffice()
+    if existing is not None:
+        return existing
+
+    if timeout <= 0:
+        raise ConverterError("LibreOffice install timeout must be positive.")
+
+    cmd = libreoffice_install_command()
+    if cmd is None:
+        raise ConverterError(
+            "No supported automatic installer (winget/brew) was found on this system. "
+            f"Please install LibreOffice manually from {LIBREOFFICE_DOWNLOAD_URL}"
+        )
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ConverterError(
+            f"LibreOffice installation timed out after {timeout:.0f}s. "
+            f"You can install it manually from {LIBREOFFICE_DOWNLOAD_URL}"
+        ) from exc
+    except OSError as exc:
+        raise ConverterError(f"Failed to start installer ({cmd[0]}): {exc}") from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        raise ConverterError(
+            f"LibreOffice installation failed: {detail}\n"
+            f"You can install it manually from {LIBREOFFICE_DOWNLOAD_URL}"
+        )
+
+    installed = find_libreoffice()
+    if installed is None:
+        raise ConverterError(
+            "LibreOffice installer finished, but 'soffice' was not found yet. "
+            "Restart the app and try again."
+        )
+    return installed
 
 
 def find_libreoffice() -> Path | None:
@@ -322,10 +415,7 @@ def add_docx(
 
     soffice = find_libreoffice()
     if soffice is None:
-        raise ConverterError(
-            "LibreOffice is required to convert .docx files, but 'soffice' was not found on PATH "
-            "or in standard install locations. Install LibreOffice and try again."
-        )
+        raise ConverterError(missing_libreoffice_message())
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_root = Path(tmp_dir)

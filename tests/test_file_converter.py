@@ -183,6 +183,71 @@ class TestDocxConversion(unittest.TestCase):
                 with self.assertRaisesRegex(file_converter.ConverterError, "timed out"):
                     file_converter.add_docx(docx, root / "out.pdf", timeout=5.0)
 
+    def test_missing_libreoffice_message_lists_no_download_types(self) -> None:
+        msg = file_converter.missing_libreoffice_message()
+        self.assertIn(".docx", msg)
+        for ext in (".txt", ".md", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff"):
+            self.assertIn(ext, msg)
+        self.assertNotIn(".docx", file_converter.format_non_docx_extensions())
+
+    def test_has_docx_inputs(self) -> None:
+        self.assertTrue(file_converter.has_docx_inputs([Path("a.txt"), Path("b.DOCX")]))
+        self.assertFalse(file_converter.has_docx_inputs([Path("a.txt"), Path("b.png")]))
+
+    def test_install_libreoffice_mocked_flows(self) -> None:
+        installed_path = Path(r"C:\Program Files\LibreOffice\program\soffice.exe")
+
+        # Already installed returns immediately without running installer
+        with (
+            patch("file_converter.find_libreoffice", return_value=installed_path),
+            patch("file_converter.subprocess.run") as mock_run,
+        ):
+            self.assertEqual(file_converter.install_libreoffice(), installed_path)
+            mock_run.assert_not_called()
+
+        # Successful install
+        with (
+            patch("file_converter.find_libreoffice", side_effect=[None, installed_path]),
+            patch("file_converter.libreoffice_install_command", return_value=["winget", "install"]),
+            patch(
+                "file_converter.subprocess.run",
+                return_value=subprocess.CompletedProcess(["winget"], 0, "ok", ""),
+            ),
+        ):
+            self.assertEqual(file_converter.install_libreoffice(), installed_path)
+
+        # Missing package manager raises actionable error
+        with (
+            patch("file_converter.find_libreoffice", return_value=None),
+            patch("file_converter.libreoffice_install_command", return_value=None),
+        ):
+            with self.assertRaisesRegex(file_converter.ConverterError, "libreoffice.org"):
+                file_converter.install_libreoffice()
+
+        # Non-zero return code raises ConverterError
+        with (
+            patch("file_converter.find_libreoffice", return_value=None),
+            patch("file_converter.libreoffice_install_command", return_value=["winget", "install"]),
+            patch(
+                "file_converter.subprocess.run",
+                return_value=subprocess.CompletedProcess(["winget"], 1, "", "access denied"),
+            ),
+        ):
+            with self.assertRaisesRegex(file_converter.ConverterError, "access denied"):
+                file_converter.install_libreoffice()
+
+        # Timeout raises ConverterError
+        with (
+            patch("file_converter.find_libreoffice", return_value=None),
+            patch("file_converter.libreoffice_install_command", return_value=["winget", "install"]),
+            patch(
+                "file_converter.subprocess.run",
+                side_effect=subprocess.TimeoutExpired(cmd="winget", timeout=10),
+            ),
+        ):
+            with self.assertRaisesRegex(file_converter.ConverterError, "timed out"):
+                file_converter.install_libreoffice(timeout=10.0)
+
 
 class TestMergeAndCLI(unittest.TestCase):
     def test_merge_multiple_inputs_in_order_each_on_new_page(self) -> None:
