@@ -364,6 +364,15 @@ def default_converted_pdf_path(output_dir: Path) -> Path:
     return output_dir / "converted.pdf"
 
 
+def build_output_pdf_path(folder: Path, filename: str, *, fallback: str = "converted") -> Path:
+    """Build a safe ``.pdf`` output path inside ``folder`` from a user-entered filename."""
+    cleaned = filename.strip()
+    if cleaned.lower().endswith(".pdf"):
+        cleaned = cleaned[:-4]
+    safe_stem = od.sanitize_filename(cleaned, fallback=fallback)
+    return folder / f"{safe_stem}.pdf"
+
+
 # ---------------------------------------------------------------------------
 # Cookie manager dialog
 # ---------------------------------------------------------------------------
@@ -806,14 +815,15 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
     dialog.grab_set()
 
     converting = {"active": False}
+    installing = {"active": False}
     file_paths: list[Path] = []
     last_output: dict[str, Path | None] = {"path": None}
 
     def _on_dialog_close() -> None:
-        if converting["active"]:
+        if converting["active"] or installing["active"]:
             messagebox.showinfo(
-                "Conversion Running",
-                "Please wait for the current PDF conversion to finish.",
+                "Task Running",
+                "Please wait for the current operation to finish.",
                 parent=dialog,
             )
             return
@@ -823,12 +833,28 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
 
     dialog.protocol("WM_DELETE_WINDOW", _on_dialog_close)
 
-    output_var = tk.StringVar(value=str(default_converted_pdf_path(Path(app.output_dir_var.get()))))
+    import file_converter as fc
+
+    initial_folder = Path(app.output_dir_var.get())
+    output_name_var = tk.StringVar(value=default_converted_pdf_path(initial_folder).name)
+    output_folder_var = tk.StringVar(value=str(initial_folder))
+    output_preview_var = tk.StringVar(value="")
     page_size_var = tk.StringVar(value=app.page_size_var.get() or "letter")
     margin_var = tk.StringVar(value=app.margin_var.get() or "0.6in")
     force_var = tk.BooleanVar(value=False)
     font_var = tk.StringVar(value="")
     status_var = tk.StringVar(value="Add one or more files to merge into a PDF.")
+
+    def _resolved_output_path() -> Path:
+        folder = Path(output_folder_var.get().strip() or str(app.output_dir_var.get()))
+        return build_output_pdf_path(folder, output_name_var.get())
+
+    def _update_output_preview(*_args: Any) -> None:
+        output_preview_var.set(f"Will save to: {_resolved_output_path()}")
+
+    output_name_var.trace_add("write", _update_output_preview)
+    output_folder_var.trace_add("write", _update_output_preview)
+    _update_output_preview()
 
     container = ttk.Frame(dialog, style="App.TFrame", padding=(16, 12, 16, 12))
     container.pack(fill="both", expand=True)
@@ -868,7 +894,34 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
         style="Muted.TLabel",
         wraplength=650,
         justify="left",
-    ).pack(anchor="w", pady=(2, 10))
+    ).pack(anchor="w", pady=(2, 8))
+
+    # Optional LibreOffice warning banner (hidden automatically once installed)
+    lo_banner = tk.Frame(container, bg="#FFFBEB", highlightbackground="#FCD34D", highlightthickness=1)
+    lo_banner_inner = tk.Frame(lo_banner, bg="#FFFBEB", padx=10, pady=8)
+    lo_banner_inner.pack(fill="x")
+    tk.Label(
+        lo_banner_inner,
+        text=(
+            "LibreOffice is not installed — it is only required for .docx files.\n"
+            f"No download needed for: {fc.format_non_docx_extensions()}"
+        ),
+        bg="#FFFBEB",
+        fg="#92400E",
+        justify="left",
+        anchor="w",
+        font=(app.font_family, 8),
+        wraplength=490,
+    ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    install_lo_btn = ttk.Button(
+        lo_banner_inner,
+        text="Install LibreOffice…",
+        style="Secondary.TButton",
+    )
+    install_lo_btn.pack(side="right")
+
+    if fc.find_libreoffice() is None:
+        lo_banner.pack(fill="x", pady=(0, 8))
 
     # Input files card
     files_card = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -918,9 +971,14 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
             listbox.selection_set(select_index)
             listbox.see(select_index)
         count = len(file_paths)
-        if not converting["active"]:
+        if not converting["active"] and not installing["active"]:
             if count == 0:
                 status_var.set("Add one or more files to merge into a PDF.")
+            elif fc.has_docx_inputs(file_paths) and fc.find_libreoffice() is None:
+                status_var.set(
+                    f"{count} file(s) added. Note: .docx requires LibreOffice "
+                    f"(no download needed for {fc.format_non_docx_extensions()})."
+                )
             else:
                 status_var.set(f"{count} file(s) ready to convert.")
 
@@ -942,7 +1000,7 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
         updated, skipped = add_unique_paths(file_paths, [Path(p) for p in chosen])
         file_paths[:] = updated
         _refresh_list(len(file_paths) - 1 if file_paths else None)
-        if skipped:
+        if skipped and not (fc.has_docx_inputs(file_paths) and fc.find_libreoffice() is None):
             status_var.set(f"{len(file_paths)} file(s) ready ({skipped} duplicate skipped).")
 
     def on_move(delta: int) -> None:
@@ -988,18 +1046,14 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
     opts_inner = ttk.Frame(opts_card, style="Card.TFrame", padding=(12, 10))
     opts_inner.pack(fill="x")
 
-    def on_browse_output() -> None:
-        current = Path(output_var.get().strip() or str(default_converted_pdf_path(Path(app.output_dir_var.get()))))
-        chosen = filedialog.asksaveasfilename(
+    def on_browse_folder() -> None:
+        chosen = filedialog.askdirectory(
             parent=dialog,
-            title="Save converted PDF as",
-            initialdir=str(current.parent),
-            initialfile=current.name,
-            defaultextension=".pdf",
-            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+            title="Choose folder to save PDF",
+            initialdir=output_folder_var.get().strip() or str(app.output_dir_var.get()),
         )
         if chosen:
-            output_var.set(chosen)
+            output_folder_var.set(chosen)
 
     def on_browse_font() -> None:
         chosen = filedialog.askopenfilename(
@@ -1010,11 +1064,25 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
         if chosen:
             font_var.set(chosen)
 
-    out_row = ttk.Frame(opts_inner, style="Card.TFrame")
-    out_row.pack(fill="x", pady=(0, 8))
-    ttk.Label(out_row, text="Output PDF", style="CardLabelBold.TLabel", width=13).pack(side="left")
-    ttk.Entry(out_row, textvariable=output_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
-    ttk.Button(out_row, text="Browse…", command=on_browse_output, style="Secondary.TButton").pack(side="left")
+    name_row = ttk.Frame(opts_inner, style="Card.TFrame")
+    name_row.pack(fill="x", pady=(0, 6))
+    ttk.Label(name_row, text="Output name", style="CardLabelBold.TLabel", width=13).pack(side="left")
+    ttk.Entry(name_row, textvariable=output_name_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Label(name_row, text="(.pdf added automatically)", style="CardMuted.TLabel").pack(side="left")
+
+    folder_row = ttk.Frame(opts_inner, style="Card.TFrame")
+    folder_row.pack(fill="x", pady=(0, 2))
+    ttk.Label(folder_row, text="Save folder", style="CardLabelBold.TLabel", width=13).pack(side="left")
+    ttk.Entry(folder_row, textvariable=output_folder_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Button(folder_row, text="Browse…", command=on_browse_folder, style="Secondary.TButton").pack(side="left")
+
+    ttk.Label(
+        opts_inner,
+        textvariable=output_preview_var,
+        style="CardMuted.TLabel",
+        wraplength=620,
+        justify="left",
+    ).pack(anchor="w", pady=(0, 8))
 
     layout_row = ttk.Frame(opts_inner, style="Card.TFrame")
     layout_row.pack(fill="x", pady=(0, 8))
@@ -1041,9 +1109,8 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
     ttk.Button(font_row, text="Browse…", command=on_browse_font, style="Secondary.TButton").pack(side="left")
 
     def _set_busy(busy: bool) -> None:
-        converting["active"] = busy
         state = "disabled" if busy else "normal"
-        for btn in (convert_btn, close_btn, add_btn, up_btn, down_btn, remove_btn, clear_btn):
+        for btn in (convert_btn, close_btn, add_btn, up_btn, down_btn, remove_btn, clear_btn, install_lo_btn):
             btn.configure(state=state)
         if busy:
             open_pdf_btn.configure(state="disabled")
@@ -1055,32 +1122,21 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
 
     open_pdf_btn.configure(command=on_open_pdf)
 
-    def on_convert() -> None:
-        if converting["active"]:
-            return
-        if not file_paths:
-            messagebox.showwarning("No Files Selected", "Add at least one file to convert.", parent=dialog)
-            return
-        raw_output = output_var.get().strip()
-        if not raw_output:
-            messagebox.showwarning("Missing Output", "Choose an output PDF file path.", parent=dialog)
-            return
-
+    def _run_conversion() -> None:
         inputs_snapshot = list(file_paths)
-        out_path = Path(raw_output)
+        out_path = _resolved_output_path()
         page_size = page_size_var.get().strip() or "letter"
         margin = margin_var.get().strip() or "0.6in"
         force = bool(force_var.get())
         font_raw = font_var.get().strip()
         font_path = Path(font_raw) if font_raw else None
 
+        converting["active"] = True
         _set_busy(True)
         status_var.set(f"Converting {len(inputs_snapshot)} file(s)…")
 
         def _worker() -> None:
             try:
-                import file_converter as fc
-
                 stats = fc.convert_files_to_pdf(
                     inputs_snapshot,
                     out_path,
@@ -1095,6 +1151,7 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
                 def _on_error() -> None:
                     if not dialog.winfo_exists():
                         return
+                    converting["active"] = False
                     _set_busy(False)
                     status_var.set(f"Error: {err_msg}")
                     messagebox.showerror("Conversion Failed", err_msg, parent=dialog)
@@ -1105,6 +1162,7 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
             def _on_done() -> None:
                 if not dialog.winfo_exists():
                     return
+                converting["active"] = False
                 _set_busy(False)
                 last_output["path"] = stats.output_path
                 open_pdf_btn.configure(state="normal")
@@ -1119,14 +1177,98 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _start_libreoffice_install(*, auto_convert: bool = False) -> None:
+        if installing["active"] or converting["active"]:
+            return
+        cmd = fc.libreoffice_install_command()
+        if cmd is None:
+            messagebox.showinfo(
+                "Manual Install Required",
+                fc.missing_libreoffice_message(),
+                parent=dialog,
+            )
+            return
+
+        installing["active"] = True
+        _set_busy(True)
+        status_var.set(
+            f"Installing LibreOffice via {cmd[0]}… (this may take a couple of minutes)."
+        )
+
+        def _install_worker() -> None:
+            try:
+                soffice_path = fc.install_libreoffice()
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _on_install_error() -> None:
+                    if not dialog.winfo_exists():
+                        return
+                    installing["active"] = False
+                    _set_busy(False)
+                    status_var.set(f"LibreOffice install failed: {err_msg.splitlines()[0]}")
+                    messagebox.showerror("LibreOffice Install Failed", err_msg, parent=dialog)
+
+                dialog.after(0, _on_install_error)
+                return
+
+            def _on_install_done() -> None:
+                if not dialog.winfo_exists():
+                    return
+                installing["active"] = False
+                _set_busy(False)
+                if lo_banner.winfo_manager():
+                    lo_banner.pack_forget()
+                app._append_log(f"Installed LibreOffice: {soffice_path}")
+                status_var.set("LibreOffice installed successfully.")
+                if auto_convert:
+                    _run_conversion()
+
+            dialog.after(0, _on_install_done)
+
+        threading.Thread(target=_install_worker, daemon=True).start()
+
+    install_lo_btn.configure(command=lambda: _start_libreoffice_install(auto_convert=False))
+
+    def on_convert() -> None:
+        if converting["active"] or installing["active"]:
+            return
+        if not file_paths:
+            messagebox.showwarning("No Files Selected", "Add at least one file to convert.", parent=dialog)
+            return
+
+        if fc.has_docx_inputs(file_paths) and fc.find_libreoffice() is None:
+            should_install = messagebox.askyesno(
+                "LibreOffice Required for .docx",
+                (
+                    "One or more selected files are .docx documents.\n\n"
+                    "LibreOffice is required to convert .docx files to PDF while keeping "
+                    "their formatting and layout.\n\n"
+                    "These file types work without downloading anything:\n"
+                    f"  {fc.format_non_docx_extensions()}\n\n"
+                    "Would you like the app to install LibreOffice for you now?"
+                ),
+                parent=dialog,
+            )
+            if should_install:
+                _start_libreoffice_install(auto_convert=True)
+            else:
+                status_var.set(
+                    "Conversion cancelled — LibreOffice is needed for .docx "
+                    f"(no download needed for {fc.format_non_docx_extensions()})."
+                )
+            return
+
+        _run_conversion()
+
     convert_btn.configure(command=on_convert)
 
     # Auto-fit dialog size and center over parent
     dialog.update_idletasks()
     screen_w = dialog.winfo_screenwidth()
     screen_h = dialog.winfo_screenheight()
-    width = min(max(700, dialog.winfo_reqwidth()), max(600, screen_w - 60))
-    height = min(max(490, dialog.winfo_reqheight() + 12), max(440, screen_h - 80))
+    width = min(max(720, dialog.winfo_reqwidth()), max(620, screen_w - 60))
+    height = min(max(560, dialog.winfo_reqheight() + 12), max(480, screen_h - 80))
     parent_x = app.root.winfo_rootx()
     parent_y = app.root.winfo_rooty()
     parent_w = max(app.root.winfo_width(), width)
@@ -1134,7 +1276,7 @@ def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
     pos_x = max(20, min(parent_x + (parent_w - width) // 2, screen_w - width - 20))
     pos_y = max(20, min(parent_y + (parent_h - height) // 2, screen_h - height - 40))
     dialog.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
-    dialog.minsize(min(600, width), min(440, height))
+    dialog.minsize(min(620, width), min(480, height))
 
     return dialog
 

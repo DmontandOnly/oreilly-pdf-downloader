@@ -422,6 +422,14 @@ class TestGuiConverterHelpers(unittest.TestCase):
     def test_default_converted_pdf_path(self) -> None:
         self.assertEqual(gui.default_converted_pdf_path(Path("/out")), Path("/out/converted.pdf"))
 
+    def test_build_output_pdf_path_normalizes_and_sanitizes(self) -> None:
+        folder = Path("/out")
+        self.assertEqual(gui.build_output_pdf_path(folder, "study notes"), folder / "study notes.pdf")
+        self.assertEqual(gui.build_output_pdf_path(folder, "report.pdf"), folder / "report.pdf")
+        self.assertEqual(gui.build_output_pdf_path(folder, "REPORT.PDF"), folder / "REPORT.pdf")
+        self.assertEqual(gui.build_output_pdf_path(folder, "   "), folder / "converted.pdf")
+        self.assertEqual(gui.build_output_pdf_path(folder, "ch1: notes?"), folder / "ch1 - notes.pdf")
+
 
 if __name__ == "__main__":
     unittest.main()
