@@ -322,6 +322,48 @@ def _choose_ui_font() -> str:
     return "DejaVu Sans"
 
 
+def converter_supported_extensions() -> tuple[str, ...]:
+    """Return sorted supported input extensions for local file-to-PDF conversion."""
+    return (".bmp", ".docx", ".gif", ".jpeg", ".jpg", ".md", ".png", ".tiff", ".txt")
+
+
+def add_unique_paths(existing: list[Path], new_paths: list[Path]) -> tuple[list[Path], int]:
+    """Append paths not already in ``existing`` (case-insensitive on Windows). Returns ``(merged, skipped)``."""
+    def _key(path: Path) -> str:
+        resolved = str(path.expanduser())
+        return resolved.lower() if sys.platform.startswith("win") else resolved
+
+    seen = {_key(p) for p in existing}
+    merged = list(existing)
+    skipped = 0
+    for path in new_paths:
+        k = _key(path)
+        if k in seen:
+            skipped += 1
+            continue
+        seen.add(k)
+        merged.append(path)
+    return merged, skipped
+
+
+def reorder_paths(paths: list[Path], index: int, delta: int) -> tuple[list[Path], int]:
+    """Move ``paths[index]`` by ``delta`` (-1 up, +1 down). Returns ``(new_list, new_index)``."""
+    if not paths or index < 0 or index >= len(paths):
+        return list(paths), index
+    target = max(0, min(len(paths) - 1, index + delta))
+    if target == index:
+        return list(paths), index
+    updated = list(paths)
+    item = updated.pop(index)
+    updated.insert(target, item)
+    return updated, target
+
+
+def default_converted_pdf_path(output_dir: Path) -> Path:
+    """Return the default output PDF path inside ``output_dir``."""
+    return output_dir / "converted.pdf"
+
+
 # ---------------------------------------------------------------------------
 # Cookie manager dialog
 # ---------------------------------------------------------------------------
@@ -742,6 +784,362 @@ def _build_cookies_dialog(
 
 
 # ---------------------------------------------------------------------------
+# Local File-to-PDF Converter dialog
+# ---------------------------------------------------------------------------
+
+
+def _build_converter_dialog(app: OreillyDownloaderApp) -> Any:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+
+    existing = getattr(app, "_converter_dialog", None)
+    if existing is not None and existing.winfo_exists():
+        existing.lift()
+        existing.focus_force()
+        return existing
+
+    dialog = tk.Toplevel(app.root)
+    app._converter_dialog = dialog
+    dialog.title("Convert Local Files to PDF")
+    dialog.configure(bg=BG_APP)
+    dialog.transient(app.root)
+    dialog.grab_set()
+
+    converting = {"active": False}
+    file_paths: list[Path] = []
+    last_output: dict[str, Path | None] = {"path": None}
+
+    def _on_dialog_close() -> None:
+        if converting["active"]:
+            messagebox.showinfo(
+                "Conversion Running",
+                "Please wait for the current PDF conversion to finish.",
+                parent=dialog,
+            )
+            return
+        if getattr(app, "_converter_dialog", None) is dialog:
+            app._converter_dialog = None
+        dialog.destroy()
+
+    dialog.protocol("WM_DELETE_WINDOW", _on_dialog_close)
+
+    output_var = tk.StringVar(value=str(default_converted_pdf_path(Path(app.output_dir_var.get()))))
+    page_size_var = tk.StringVar(value=app.page_size_var.get() or "letter")
+    margin_var = tk.StringVar(value=app.margin_var.get() or "0.6in")
+    force_var = tk.BooleanVar(value=False)
+    font_var = tk.StringVar(value="")
+    status_var = tk.StringVar(value="Add one or more files to merge into a PDF.")
+
+    container = ttk.Frame(dialog, style="App.TFrame", padding=(16, 12, 16, 12))
+    container.pack(fill="both", expand=True)
+
+    # Pin action bar to bottom so buttons are always visible even when resized
+    bottom_bar = ttk.Frame(container, style="App.TFrame")
+    bottom_bar.pack(side="bottom", fill="x", pady=(10, 0))
+
+    status_label = ttk.Label(
+        bottom_bar,
+        textvariable=status_var,
+        style="Muted.TLabel",
+        wraplength=640,
+        justify="left",
+    )
+    status_label.pack(anchor="w", pady=(0, 8))
+
+    actions = ttk.Frame(bottom_bar, style="App.TFrame")
+    actions.pack(fill="x")
+
+    open_pdf_btn = ttk.Button(actions, text="Open PDF", style="Secondary.TButton", state="disabled")
+    open_pdf_btn.pack(side="left")
+
+    convert_btn = ttk.Button(actions, text="Convert to PDF", style="Primary.TButton")
+    convert_btn.pack(side="right")
+    close_btn = ttk.Button(actions, text="Close", command=_on_dialog_close, style="Secondary.TButton")
+    close_btn.pack(side="right", padx=(0, 8))
+
+    # Header
+    ttk.Label(container, text="Convert Local Files to PDF", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(
+        container,
+        text=(
+            "Merge .txt, .md, .docx, and image files (.png, .jpg, .jpeg, .bmp, .gif, .tiff) "
+            "into one PDF. No O'Reilly cookies required."
+        ),
+        style="Muted.TLabel",
+        wraplength=650,
+        justify="left",
+    ).pack(anchor="w", pady=(2, 10))
+
+    # Input files card
+    files_card = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
+    files_card.pack(fill="both", expand=True, pady=(0, 10))
+    files_inner = ttk.Frame(files_card, style="Card.TFrame", padding=(12, 10))
+    files_inner.pack(fill="both", expand=True)
+
+    ttk.Label(files_inner, text="Input Files (merged in order)", style="CardLabelBold.TLabel").pack(
+        anchor="w", pady=(0, 6)
+    )
+
+    list_row = ttk.Frame(files_inner, style="Card.TFrame")
+    list_row.pack(fill="both", expand=True)
+
+    list_frame = ttk.Frame(list_row, style="Card.TFrame")
+    list_frame.pack(side="left", fill="both", expand=True)
+
+    scrollbar = ttk.Scrollbar(list_frame, orient="vertical")
+    listbox = tk.Listbox(
+        list_frame,
+        height=7,
+        selectmode="extended",
+        activestyle="none",
+        bg="#FFFFFF",
+        fg=TEXT_PRIMARY,
+        selectbackground="#E0E7FF",
+        selectforeground="#111827",
+        highlightthickness=1,
+        highlightbackground=BORDER_INPUT,
+        relief="flat",
+        font=(app.font_family, 9),
+        yscrollcommand=scrollbar.set,
+    )
+    scrollbar.configure(command=listbox.yview)
+    listbox.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    btn_col = ttk.Frame(list_row, style="Card.TFrame")
+    btn_col.pack(side="right", fill="y", padx=(10, 0))
+
+    def _refresh_list(select_index: int | None = None) -> None:
+        listbox.delete(0, "end")
+        for path in file_paths:
+            listbox.insert("end", str(path))
+        if select_index is not None and 0 <= select_index < len(file_paths):
+            listbox.selection_clear(0, "end")
+            listbox.selection_set(select_index)
+            listbox.see(select_index)
+        count = len(file_paths)
+        if not converting["active"]:
+            if count == 0:
+                status_var.set("Add one or more files to merge into a PDF.")
+            else:
+                status_var.set(f"{count} file(s) ready to convert.")
+
+    def on_add_files() -> None:
+        exts = " ".join(f"*{ext}" for ext in converter_supported_extensions())
+        chosen = filedialog.askopenfilenames(
+            parent=dialog,
+            title="Select files to convert",
+            filetypes=[
+                ("Supported files", exts),
+                ("Text & Markdown", "*.txt *.md"),
+                ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.tiff"),
+                ("Word Documents", "*.docx"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not chosen:
+            return
+        updated, skipped = add_unique_paths(file_paths, [Path(p) for p in chosen])
+        file_paths[:] = updated
+        _refresh_list(len(file_paths) - 1 if file_paths else None)
+        if skipped:
+            status_var.set(f"{len(file_paths)} file(s) ready ({skipped} duplicate skipped).")
+
+    def on_move(delta: int) -> None:
+        sel = listbox.curselection()
+        if not sel:
+            return
+        updated, new_idx = reorder_paths(file_paths, sel[0], delta)
+        file_paths[:] = updated
+        _refresh_list(new_idx)
+
+    def on_remove() -> None:
+        sel = sorted(listbox.curselection(), reverse=True)
+        if not sel:
+            return
+        for idx in sel:
+            file_paths.pop(idx)
+        _refresh_list()
+
+    def on_clear() -> None:
+        file_paths.clear()
+        _refresh_list()
+
+    add_btn = ttk.Button(btn_col, text="Add Files…", command=on_add_files, style="Secondary.TButton")
+    add_btn.pack(fill="x", pady=(0, 6))
+    up_btn = ttk.Button(btn_col, text="Move Up", command=lambda: on_move(-1), style="Secondary.TButton")
+    up_btn.pack(fill="x", pady=(0, 4))
+    down_btn = ttk.Button(btn_col, text="Move Down", command=lambda: on_move(1), style="Secondary.TButton")
+    down_btn.pack(fill="x", pady=(0, 8))
+    remove_btn = ttk.Button(btn_col, text="Remove", command=on_remove, style="Secondary.TButton")
+    remove_btn.pack(fill="x", pady=(0, 4))
+    clear_btn = ttk.Button(btn_col, text="Clear", command=on_clear, style="Secondary.TButton")
+    clear_btn.pack(fill="x")
+
+    ttk.Label(
+        files_inner,
+        text="Each file starts on a new page. .txt/.md must be UTF-8; .docx requires LibreOffice installed.",
+        style="CardMuted.TLabel",
+    ).pack(anchor="w", pady=(6, 0))
+
+    # Output & options card
+    opts_card = tk.Frame(container, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1)
+    opts_card.pack(fill="x")
+    opts_inner = ttk.Frame(opts_card, style="Card.TFrame", padding=(12, 10))
+    opts_inner.pack(fill="x")
+
+    def on_browse_output() -> None:
+        current = Path(output_var.get().strip() or str(default_converted_pdf_path(Path(app.output_dir_var.get()))))
+        chosen = filedialog.asksaveasfilename(
+            parent=dialog,
+            title="Save converted PDF as",
+            initialdir=str(current.parent),
+            initialfile=current.name,
+            defaultextension=".pdf",
+            filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+        )
+        if chosen:
+            output_var.set(chosen)
+
+    def on_browse_font() -> None:
+        chosen = filedialog.askopenfilename(
+            parent=dialog,
+            title="Choose Unicode TTF/OTF font",
+            filetypes=[("Font files", "*.ttf *.otf"), ("All files", "*.*")],
+        )
+        if chosen:
+            font_var.set(chosen)
+
+    out_row = ttk.Frame(opts_inner, style="Card.TFrame")
+    out_row.pack(fill="x", pady=(0, 8))
+    ttk.Label(out_row, text="Output PDF", style="CardLabelBold.TLabel", width=13).pack(side="left")
+    ttk.Entry(out_row, textvariable=output_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Button(out_row, text="Browse…", command=on_browse_output, style="Secondary.TButton").pack(side="left")
+
+    layout_row = ttk.Frame(opts_inner, style="Card.TFrame")
+    layout_row.pack(fill="x", pady=(0, 8))
+    ttk.Label(layout_row, text="Page size", style="CardLabelBold.TLabel", width=13).pack(side="left")
+    ttk.Combobox(
+        layout_row,
+        textvariable=page_size_var,
+        values=("letter", "a4", "legal"),
+        width=10,
+    ).pack(side="left", padx=(0, 16))
+    ttk.Label(layout_row, text="Margin", style="CardLabel.TLabel").pack(side="left", padx=(0, 6))
+    ttk.Entry(layout_row, textvariable=margin_var, width=9).pack(side="left", padx=(0, 16))
+    ttk.Checkbutton(
+        layout_row,
+        text="Overwrite existing file",
+        variable=force_var,
+        style="Card.TCheckbutton",
+    ).pack(side="left")
+
+    font_row = ttk.Frame(opts_inner, style="Card.TFrame")
+    font_row.pack(fill="x")
+    ttk.Label(font_row, text="Font (optional)", style="CardLabel.TLabel", width=13).pack(side="left")
+    ttk.Entry(font_row, textvariable=font_var).pack(side="left", fill="x", expand=True, padx=(0, 8))
+    ttk.Button(font_row, text="Browse…", command=on_browse_font, style="Secondary.TButton").pack(side="left")
+
+    def _set_busy(busy: bool) -> None:
+        converting["active"] = busy
+        state = "disabled" if busy else "normal"
+        for btn in (convert_btn, close_btn, add_btn, up_btn, down_btn, remove_btn, clear_btn):
+            btn.configure(state=state)
+        if busy:
+            open_pdf_btn.configure(state="disabled")
+
+    def on_open_pdf() -> None:
+        target = last_output["path"]
+        if target is not None and target.is_file():
+            open_path_in_os(target)
+
+    open_pdf_btn.configure(command=on_open_pdf)
+
+    def on_convert() -> None:
+        if converting["active"]:
+            return
+        if not file_paths:
+            messagebox.showwarning("No Files Selected", "Add at least one file to convert.", parent=dialog)
+            return
+        raw_output = output_var.get().strip()
+        if not raw_output:
+            messagebox.showwarning("Missing Output", "Choose an output PDF file path.", parent=dialog)
+            return
+
+        inputs_snapshot = list(file_paths)
+        out_path = Path(raw_output)
+        page_size = page_size_var.get().strip() or "letter"
+        margin = margin_var.get().strip() or "0.6in"
+        force = bool(force_var.get())
+        font_raw = font_var.get().strip()
+        font_path = Path(font_raw) if font_raw else None
+
+        _set_busy(True)
+        status_var.set(f"Converting {len(inputs_snapshot)} file(s)…")
+
+        def _worker() -> None:
+            try:
+                import file_converter as fc
+
+                stats = fc.convert_files_to_pdf(
+                    inputs_snapshot,
+                    out_path,
+                    force=force,
+                    page_size=page_size,
+                    margin=margin,
+                    font_path=font_path,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+
+                def _on_error() -> None:
+                    if not dialog.winfo_exists():
+                        return
+                    _set_busy(False)
+                    status_var.set(f"Error: {err_msg}")
+                    messagebox.showerror("Conversion Failed", err_msg, parent=dialog)
+
+                dialog.after(0, _on_error)
+                return
+
+            def _on_done() -> None:
+                if not dialog.winfo_exists():
+                    return
+                _set_busy(False)
+                last_output["path"] = stats.output_path
+                open_pdf_btn.configure(state="normal")
+                summary = (
+                    f"Done! Saved {stats.page_count} page(s) from {stats.file_count} file(s) "
+                    f"({od.format_bytes(stats.file_size_bytes)}) to {stats.output_path.name}"
+                )
+                status_var.set(summary)
+                app._append_log(summary)
+
+            dialog.after(0, _on_done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    convert_btn.configure(command=on_convert)
+
+    # Auto-fit dialog size and center over parent
+    dialog.update_idletasks()
+    screen_w = dialog.winfo_screenwidth()
+    screen_h = dialog.winfo_screenheight()
+    width = min(max(700, dialog.winfo_reqwidth()), max(600, screen_w - 60))
+    height = min(max(490, dialog.winfo_reqheight() + 12), max(440, screen_h - 80))
+    parent_x = app.root.winfo_rootx()
+    parent_y = app.root.winfo_rooty()
+    parent_w = max(app.root.winfo_width(), width)
+    parent_h = max(app.root.winfo_height(), height)
+    pos_x = max(20, min(parent_x + (parent_w - width) // 2, screen_w - width - 20))
+    pos_y = max(20, min(parent_y + (parent_h - height) // 2, screen_h - height - 40))
+    dialog.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
+    dialog.minsize(min(600, width), min(440, height))
+
+    return dialog
+
+
+# ---------------------------------------------------------------------------
 # Main Tkinter Application
 # ---------------------------------------------------------------------------
 
@@ -1095,6 +1493,12 @@ class OreillyDownloaderApp:
             highlightbackground=BORDER,
         )
         self.cookie_badge_label.pack(side="left", padx=(0, 8))
+        ttk.Button(
+            cookie_box,
+            text="Convert Files…",
+            command=lambda: _build_converter_dialog(self),
+            style="Secondary.TButton",
+        ).pack(side="left", padx=(0, 8))
         ttk.Button(
             cookie_box,
             text="Cookies…",

@@ -108,6 +108,7 @@ The desktop interface gives you:
 - **Guided cookie setup**: on first run (or whenever cookies are missing), walks you step by step through signing in, copying cookies from DevTools with a one-click snippet button, pasting from clipboard, verifying online, or clearing them manually.
 - **Automatic cookie cleanup**: clears in-memory session cookies, Chrome storage, and saved cookie files when the queue completes or when you close the app (toggleable in **Options ▾**).
 - **Clean defaults**: workers, page size, margin, subfolder, and link options are tucked behind **Options ▾**.
+- **Local file-to-PDF converter**: click **Convert Files…** in the top bar to merge `.txt`, `.md`, `.docx`, and image files into one PDF without needing cookies.
 
 ### Option 3: Windows Interactive CLI Launcher
 

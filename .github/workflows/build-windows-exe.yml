@@ -49,6 +49,10 @@ jobs:
             --collect-all selenium `
             --collect-data certifi `
             --hidden-import oreilly_downloader `
+            --hidden-import file_converter `
+            --hidden-import fpdf `
+            --hidden-import PIL `
+            --hidden-import fontTools.ttLib `
             --hidden-import pypdf `
             --hidden-import requests `
             --hidden-import urllib3 `

@@ -390,5 +390,38 @@ class TestCoreDownloaderHooks(unittest.TestCase):
         self.assertIn("findArticle()", od.SCROLL_AND_WAIT_IMAGES_JS)
 
 
+class TestGuiConverterHelpers(unittest.TestCase):
+    def test_supported_extensions_match_file_converter(self) -> None:
+        import file_converter as fc
+
+        self.assertEqual(gui.converter_supported_extensions(), tuple(sorted(fc.SUPPORTED_EXTENSIONS)))
+
+    def test_add_unique_paths_deduplicates(self) -> None:
+        p1 = Path("C:/tmp/notes.txt")
+        p2 = Path("C:/tmp/photo.png")
+        merged, skipped = gui.add_unique_paths([p1], [p1, p2, Path("C:/tmp/NOTES.TXT")])
+        expected_skipped = 2 if sys.platform.startswith("win") else 1
+        self.assertEqual(skipped, expected_skipped)
+        self.assertEqual(merged[0], p1)
+        self.assertEqual(merged[1], p2)
+
+    def test_reorder_paths_moves_and_clamps(self) -> None:
+        paths = [Path("a.txt"), Path("b.txt"), Path("c.txt")]
+        moved, idx = gui.reorder_paths(paths, 2, -1)
+        self.assertEqual(moved, [Path("a.txt"), Path("c.txt"), Path("b.txt")])
+        self.assertEqual(idx, 1)
+
+        clamped, idx = gui.reorder_paths(paths, 0, -1)
+        self.assertEqual(clamped, paths)
+        self.assertEqual(idx, 0)
+
+        clamped_end, idx = gui.reorder_paths(paths, 2, 1)
+        self.assertEqual(clamped_end, paths)
+        self.assertEqual(idx, 2)
+
+    def test_default_converted_pdf_path(self) -> None:
+        self.assertEqual(gui.default_converted_pdf_path(Path("/out")), Path("/out/converted.pdf"))
+
+
 if __name__ == "__main__":
     unittest.main()
