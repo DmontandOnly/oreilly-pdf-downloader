@@ -30,8 +30,9 @@ Compared to basic sequential `oreilly2pdf` wrapper scripts:
 
 - **Python 3.10+** (on Windows, check *"Add Python to PATH"* during install)
 - **Google Chrome** (installed and up to date; Selenium 4 manages ChromeDriver automatically)
-- **Python packages**: `requests`, `selenium`, `pypdf` (see [requirements.txt](./requirements.txt))
-- **An active O'Reilly Learning account** with access to the book(s) you export
+- **Python packages**: `requests`, `selenium`, `pypdf`, `fpdf2` (pulls in `Pillow`; see [requirements.txt](./requirements.txt))
+- **LibreOffice (optional)**: Only required when converting `.docx` files via `--convert`
+- **An active O'Reilly Learning account** with access to the book(s) you export (not required for `--convert`)
 
 ---
 
@@ -117,6 +118,20 @@ Download multiple books from a batch file (`books.txt`, one ID/URL per line, `#`
 python oreilly_downloader.py --batch books.txt --workers 2
 ```
 
+### Converting Local Files to PDF (`--convert`)
+
+Convert local `.txt`, `.md` (plain text), `.docx` (requires LibreOffice), and image files (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.gif`, `.tiff`) into one merged PDF in argument order (no cookies required):
+
+```bash
+# Integrated flag
+python oreilly_downloader.py --convert notes.txt photo.jpg report.docx -o out.pdf
+
+# Standalone module
+python file_converter.py notes.txt photo.jpg report.docx -o out.pdf --force --page-size a4
+```
+
+Each input starts on a new page. Text must be UTF-8 and uses a Unicode TTF font (override with `--font <path.ttf>`); missing glyphs fail with a clear error. Images preserve aspect ratio and apply EXIF rotation, with one page per frame for multi-frame GIF/TIFF files. Existing output files are not overwritten without `--force`.
+
 Resume an interrupted download:
 - Just **re-run the exact same command**. Completed chapters cached in `.oreilly_cache/<book_id>/` (or `<Book Title>/chapters/` with `--keep-chapters`) are automatically validated and reused.
 - Pass `--no-resume` to force re-rendering all chapters from scratch.
@@ -143,6 +158,9 @@ Resume an interrupted download:
 | `--page-size SIZE` | `letter` | `letter`, `a4`, `legal`, or CSS dimensions |
 | `--margin DIM` | `0.6in` | CSS `@page` margin (e.g., `0.6in`, `15mm`) |
 | `--no-resolve-links` | off | Skip cross-chapter link rewriting (faster/less RAM) |
+| `--convert` | off | Convert local files to one PDF (bypasses cookie loading) |
+| `--force` | off | Overwrite existing output PDF when using `--convert` |
+| `--font PATH` | auto-detect | Explicit Unicode TTF font file for `--convert` text inputs |
 | `-v, --verbose` | off | Print extra diagnostics (retries, skipped cookies) |
 
 ---
