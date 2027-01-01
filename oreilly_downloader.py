@@ -1731,6 +1731,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Keep saved cookies file after download completes (default: clear all cookies).",
     )
     parser.add_argument(
+        "--convert",
+        action="store_true",
+        help=(
+            "Convert local files (.txt, .md, .docx, images) into one PDF instead of "
+            "downloading from O'Reilly (does not require cookies)."
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing output PDF when using --convert.",
+    )
+    parser.add_argument(
+        "--font",
+        type=Path,
+        default=None,
+        help="Path to a Unicode TTF font file for text inputs when using --convert.",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",

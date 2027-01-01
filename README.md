@@ -185,6 +185,9 @@ Resume an interrupted download:
 | `--margin DIM` | `0.6in` | CSS `@page` margin (e.g., `0.6in`, `15mm`) |
 | `--no-resolve-links` | off | Skip cross-chapter link rewriting (faster/less RAM) |
 | `--keep-cookies` | off | Keep saved cookies file after a completed download (default: wipe cookies on finish) |
+| `--convert` | off | Convert local files to one PDF (bypasses cookie loading) |
+| `--force` | off | Overwrite existing output PDF when using `--convert` |
+| `--font PATH` | auto-detect | Explicit Unicode TTF font file for `--convert` text inputs |
 | `-v, --verbose` | off | Print extra diagnostics (retries, skipped cookies) |
 
 ---

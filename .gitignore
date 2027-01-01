@@ -12,11 +12,13 @@
 !/requirements.txt
 !/cookies.example.json
 !/oreilly_downloader.py
+!/file_converter.py
 !/oreilly_gui.py
 !/download_oreilly.bat
 !/launch_gui.bat
 !/tests/
 !/tests/test_oreilly_downloader.py
+!/tests/test_file_converter.py
 !/tests/test_oreilly_gui.py
 !/.github/
 !/.github/workflows/
