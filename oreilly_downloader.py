@@ -132,6 +132,7 @@ class RenderStats:
     rendered: int = 0
     retries: int = 0
     failures: list[tuple[int, str, str]] = field(default_factory=list)
+    cancelled: bool = False
     start_time: float = field(default_factory=time.monotonic)
 
 
@@ -260,9 +261,16 @@ def load_batch_ids(batch_path: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def get_app_dir() -> Path:
+    """Return the directory containing the running script or frozen executable."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def find_default_cookie_file(search_dirs: Iterable[Path] | None = None) -> Path | None:
     """Find a cookies file in common locations (case-insensitive)."""
-    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), Path(__file__).resolve().parent]
+    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), get_app_dir()]
     lower_candidates = {name.lower() for name in DEFAULT_COOKIE_CANDIDATES}
     seen: set[Path] = set()
     for directory in dirs:
@@ -394,6 +402,65 @@ def load_cookies(*, inline: str | None = None, cookie_file: Path | None = None) 
     raw = path.read_text(encoding="utf-8", errors="replace")
     cookies = parse_cookie_content(raw)
     return cookies, str(path)
+
+
+def clear_saved_cookies(
+    explicit_paths: Iterable[Path] = (),
+    search_dirs: Iterable[Path] | None = None,
+) -> list[Path]:
+    """Overwrite and delete saved session cookie files.
+
+    Never deletes ``cookies.example.json`` or unrelated files.
+    Returns the list of removed file paths.
+    """
+    candidates: set[Path] = set()
+    for raw_path in explicit_paths:
+        try:
+            resolved = Path(raw_path).resolve()
+        except OSError:
+            continue
+        if resolved.is_file():
+            candidates.add(resolved)
+
+    dirs = list(search_dirs) if search_dirs is not None else [Path.cwd(), get_app_dir()]
+    lower_names = {name.lower() for name in DEFAULT_COOKIE_CANDIDATES}
+    for directory in dirs:
+        try:
+            resolved_dir = directory.resolve()
+        except OSError:
+            continue
+        if not resolved_dir.is_dir():
+            continue
+        try:
+            entries = list(resolved_dir.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_file() and entry.name.lower() in lower_names:
+                try:
+                    candidates.add(entry.resolve())
+                except OSError:
+                    continue
+
+    removed: list[Path] = []
+    for path in sorted(candidates):
+        if path.name.lower() == "cookies.example.json":
+            continue
+        try:
+            size = path.stat().st_size
+            if size > 0:
+                with path.open("r+b") as fh:
+                    fh.write(b"\x00" * size)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+        except OSError:
+            pass
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path)
+        except OSError:
+            continue
+    return removed
 
 
 # ---------------------------------------------------------------------------
@@ -530,9 +597,31 @@ def fetch_book(book_id: str, session: requests.Session) -> BookMeta:
 # Headless Chrome JS & rendering
 # ---------------------------------------------------------------------------
 
-SCROLL_AND_WAIT_IMAGES_JS = """
+FIND_ARTICLE_JS = """
+function findArticle() {
+    const selectors = [
+        '#content-panel > section > article',
+        '#content-panel article',
+        '#sbo-rt-content',
+        'main article',
+        '[role="main"] article',
+        'article',
+    ];
+    for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (!el) continue;
+        const text = (el.textContent || '').trim();
+        if (sel !== 'article' || text.length > 0 || el.querySelector('img, pre, h1, h2, table, section')) {
+            return el;
+        }
+    }
+    return null;
+}
+"""
+
+SCROLL_AND_WAIT_IMAGES_JS = FIND_ARTICLE_JS + """
 return await new Promise((resolve) => {
-    const article = document.querySelector('#content-panel > section > article');
+    const article = findArticle();
     const scope = article || document;
     const imgs = scope.querySelectorAll('img');
     imgs.forEach(img => {
@@ -697,12 +786,13 @@ def build_cleanup_js(
     css_js = json.dumps(css_text)
 
     return f"""
-(function() {{
+return (function() {{
     const bookId = {book_id_js};
     const knownFiles = {filenames_js};
     const printCss = {css_js};
+    {FIND_ARTICLE_JS}
 
-    const content = document.querySelector('#content-panel > section > article');
+    const content = findArticle();
     if (!content) return false;
 
     // Resolve relative media URLs to absolute before detaching from the DOM
@@ -799,25 +889,24 @@ def _make_driver():
     from selenium.webdriver.chrome.options import Options
 
     options = Options()
-    options.page_load_strategy = "eager"
     options.add_argument("--headless=new")
     options.add_argument("--disable-gpu")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-extensions")
-    options.add_argument("--disable-background-networking")
-    options.add_argument("--disable-default-apps")
-    options.add_argument("--disable-notifications")
-    options.add_argument("--disable-sync")
-    options.add_argument("--mute-audio")
-    options.add_argument("--no-first-run")
     options.add_argument("--run-all-compositor-stages-before-draw")
-    options.add_argument("--window-size=1280,2400")
-    options.add_argument(f"--user-agent={USER_AGENT}")
-    options.add_experimental_option("excludeSwitches", ["enable-logging"])
+    options.add_argument("--window-size=1280,4096")
+
+    service = None
+    if sys.platform.startswith("win"):
+        import subprocess
+        from selenium.webdriver.chrome.service import Service
+
+        service = Service()
+        service.creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     try:
-        driver = webdriver.Chrome(options=options)
+        driver = webdriver.Chrome(service=service, options=options) if service is not None else webdriver.Chrome(options=options)
     except Exception as exc:
         raise DownloaderError(
             f"Failed to start headless Chrome: {exc}\n"
@@ -828,10 +917,21 @@ def _make_driver():
     return driver
 
 
-def _inject_cookies(driver, cookies: dict[str, str], *, verbose: bool = False) -> None:
-    """Navigate to O'Reilly origin and inject session cookies."""
-    driver.get(f"{BASE_URL}/robots.txt")
+def _inject_cookies(
+    driver,
+    cookies: dict[str, str],
+    *,
+    verbose: bool = False,
+    on_log: Callable[[str], None] | None = None,
+) -> tuple[int, list[str]]:
+    """Navigate to O'Reilly origin and inject session cookies.
+
+    Returns ``(injected_count, skipped_cookie_names)``.
+    """
+    driver.get(BASE_URL)
+    time.sleep(1.0)
     injected = 0
+    skipped: list[str] = []
     for name, value in cookies.items():
         if not name:
             continue
@@ -845,33 +945,107 @@ def _inject_cookies(driver, cookies: dict[str, str], *, verbose: bool = False) -
                 driver.add_cookie({"name": name, "value": value, "path": "/"})
                 injected += 1
             except Exception:
+                skipped.append(name)
                 if verbose:
                     print(f"  [warn] Skipped cookie {name!r}: {exc}", file=sys.stderr)
+    if on_log is not None:
+        if skipped:
+            on_log(
+                f"Chrome worker injected {injected}/{len(cookies)} cookie(s); "
+                f"skipped: {', '.join(skipped[:8])}"
+            )
+        else:
+            on_log(f"Chrome worker ready (injected {injected}/{len(cookies)} cookie(s)).")
     if injected == 0:
         raise DownloaderError("Failed to inject any cookies into Chrome.")
+    return injected, skipped
 
 
 def _wait_for_chapter_content(driver, timeout: float) -> bool:
     """Wait until the O'Reilly SPA renders real chapter content inside the article."""
     from selenium.webdriver.support.ui import WebDriverWait
 
+    wait_js = FIND_ARTICLE_JS + """
+        const a = findArticle();
+        if (!a) return false;
+        const text = (a.textContent || '').trim();
+        if (!text || text.includes('Hang tight')) return false;
+        return a.querySelectorAll('p').length > 2
+            || a.querySelectorAll('section, img, pre, h1, h2, table').length > 0
+            || text.length > 80;
+    """
     try:
-        WebDriverWait(driver, timeout).until(
-            lambda d: d.execute_script(
-                """
-                const a = document.querySelector('#content-panel > section > article');
-                if (!a) return false;
-                const text = (a.textContent || '').trim();
-                if (!text || text.includes('Hang tight')) return false;
-                return a.querySelectorAll('p').length > 2
-                    || a.querySelectorAll('section, img, pre, h1, h2, table').length > 0
-                    || text.length > 80;
-                """
-            )
-        )
+        WebDriverWait(driver, timeout).until(lambda d: d.execute_script(wait_js))
         return True
     except Exception:
         return False
+
+
+def _diagnose_missing_article(driver) -> tuple[str, bool]:
+    """Inspect the active page when no article element is found.
+
+    Returns ``(message, is_fatal)`` so login/access/challenge pages fail fast
+    with actionable context instead of retrying every chapter blindly.
+    """
+    url = ""
+    title = ""
+    snippet = ""
+    try:
+        info = driver.execute_script(
+            """
+            return {
+                url: String(location.href || ''),
+                title: String(document.title || ''),
+                text: String((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 180)
+            };
+            """
+        ) or {}
+        url = str(info.get("url", ""))
+        title = str(info.get("title", ""))
+        snippet = str(info.get("text", ""))
+    except Exception:
+        url = str(getattr(driver, "current_url", "") or "")
+
+    url_l = url.lower()
+    title_l = title.lower()
+    snippet_l = snippet.lower()
+    if (
+        "/login" in url_l
+        or "/signin" in url_l
+        or "member/login" in url_l
+        or title_l.startswith(("sign in", "log in"))
+        or "sign in - o'reilly" in title_l
+        or "log in - o'reilly" in title_l
+        or ("/library/view/" not in url_l and "sign in to o'reilly" in snippet_l)
+    ):
+        return (
+            "Redirected to O'Reilly login page. Your session cookies expired or are missing HttpOnly auth cookies "
+            f"(title={title!r}, url={url}). Refresh cookies and retry.",
+            True,
+        )
+    if (
+        any(tok in title_l for tok in ("just a moment", "attention required", "access denied"))
+        or "verify you are human" in snippet_l
+    ):
+        return (
+            "O'Reilly returned a verification/access-denied page to headless Chrome "
+            f"(title={title!r}, url={url}). Wait a bit, try Workers=1, or check access in your browser.",
+            True,
+        )
+    if any(tok in snippet_l for tok in ("start your free trial", "subscribe to continue")):
+        return (
+            f"O'Reilly showed a subscription/paywall page (title={title!r}, url={url}). "
+            "Verify your cookies belong to an active subscription with access to this book.",
+            True,
+        )
+
+    details = f"url={url!r}, title={title!r}"
+    if snippet:
+        details += f", text={snippet[:120]!r}"
+    return (
+        f"Chapter content element not found ({details}).",
+        False,
+    )
 
 
 def _print_to_pdf(driver) -> bytes:
@@ -912,8 +1086,8 @@ def _render_single_chapter(
         )
     loaded = _wait_for_chapter_content(driver, timeout)
     if not loaded:
-        # Short grace period for sparse chapters (e.g. cover pages / title sheets)
-        time.sleep(2.0)
+        # Grace period for sparse or slow-hydrating SPA chapters (matches oreilly2pdf)
+        time.sleep(5.0)
 
     current_url = (driver.current_url or "").lower()
     if "/login" in current_url or "signin" in current_url:
@@ -925,11 +1099,13 @@ def _render_single_chapter(
     driver.execute_script(SCROLL_AND_WAIT_IMAGES_JS)
     found_article = driver.execute_script(cleanup_js)
     if not found_article:
-        raise RuntimeError(
-            "Chapter content element not found (session may have expired or page blocked)."
-        )
+        msg, is_fatal = _diagnose_missing_article(driver)
+        if is_fatal:
+            raise DownloaderError(msg)
+        raise RuntimeError(msg)
 
     driver.execute_script(RESOLVE_AND_RELOAD_IMAGES_JS)
+    time.sleep(0.3)
     driver.execute_script(REMOVE_RESIDUAL_OVERLAYS_JS)
 
     pdf_bytes = _print_to_pdf(driver)
@@ -951,6 +1127,9 @@ def render_chapters(
     margin: str = "0.6in",
     verbose: bool = False,
     on_progress: Callable[[RenderStats, Chapter, str], None] | None = None,
+    on_chapter_event: Callable[[RenderStats, int, Chapter, str, str], None] | None = None,
+    on_log: Callable[[str], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[list[Path], RenderStats]:
     """Render all chapters in parallel with reusable Chrome workers and resume caching."""
     chapters_dir.mkdir(parents=True, exist_ok=True)
@@ -974,10 +1153,16 @@ def render_chapters(
             stats.completed += 1
             if on_progress:
                 on_progress(stats, chapter, "cached")
+            if on_chapter_event:
+                on_chapter_event(stats, idx, chapter, "cached", "Resumed from cache")
         else:
             pending.append((idx, chapter, target))
 
     if not pending:
+        return pdf_paths, stats
+
+    if stop_event is not None and stop_event.is_set():
+        stats.cancelled = True
         return pdf_paths, stats
 
     actual_workers = max(1, min(workers, len(pending)))
@@ -985,44 +1170,65 @@ def render_chapters(
     for item in pending:
         work_queue.put(item)
 
-    stop_event = threading.Event()
+    fatal_event = threading.Event()
     stats_lock = threading.Lock()
     driver_lock = threading.Lock()
     active_drivers: list = []
 
+    def _is_cancelled() -> bool:
+        return stop_event is not None and stop_event.is_set()
+
+    def _should_stop() -> bool:
+        return fatal_event.is_set() or _is_cancelled()
+
+    def _emit_event(idx: int, chapter: Chapter, status: str, detail: str = "") -> None:
+        if on_chapter_event:
+            on_chapter_event(stats, idx, chapter, status, detail)
+
     def worker_loop() -> None:
         driver = None
         try:
-            while not stop_event.is_set():
+            while not _should_stop():
                 try:
                     idx, chapter, target = work_queue.get_nowait()
                 except queue.Empty:
                     return
 
+                with stats_lock:
+                    _emit_event(idx, chapter, "rendering", "")
+
                 last_error = ""
                 success = False
+                is_fatal = False
                 for attempt in range(retries + 1):
-                    if stop_event.is_set():
+                    if _should_stop():
                         break
                     try:
                         if driver is None:
                             driver = _make_driver()
                             with driver_lock:
                                 active_drivers.append(driver)
-                            _inject_cookies(driver, cookies, verbose=verbose)
+                            _inject_cookies(driver, cookies, verbose=verbose, on_log=on_log)
                         _render_single_chapter(driver, chapter, cleanup_js, timeout, target)
                         success = True
                         break
                     except DownloaderError as exc:
                         # Fatal auth/config error: fail fast instead of retrying or hanging
                         last_error = str(exc)
-                        stop_event.set()
+                        is_fatal = True
+                        fatal_event.set()
                         break
                     except Exception as exc:
                         last_error = str(exc)
-                        if attempt < retries and not stop_event.is_set():
+                        if attempt < retries and not _should_stop():
                             with stats_lock:
                                 stats.retries += 1
+                                _emit_event(
+                                    idx,
+                                    chapter,
+                                    "retrying",
+                                    f"Retry {attempt + 1}/{retries}: {last_error}",
+                                )
                             if verbose:
                                 print(
                                     f"  [retry {attempt + 1}/{retries}] {chapter.title}: {last_error}",
@@ -1035,18 +1241,30 @@ def render_chapters(
                                     if driver in active_drivers:
                                         active_drivers.remove(driver)
                                 driver = None
-                            time.sleep(min(2.0 ** (attempt + 1), 8.0))
+                            backoff = min(2.0 ** (attempt + 1), 8.0)
+                            deadline = time.monotonic() + backoff
+                            while not _should_stop() and time.monotonic() < deadline:
+                                time.sleep(0.2)
 
                 with stats_lock:
-                    stats.completed += 1
                     if success:
+                        stats.completed += 1
                         stats.rendered += 1
                         status = "done"
+                        detail = ""
+                    elif _is_cancelled() and not is_fatal:
+                        stats.cancelled = True
+                        status = "cancelled"
+                        detail = "Stopped"
                     else:
+                        stats.completed += 1
                         stats.failures.append((idx, chapter.title, last_error))
                         status = "failed"
-                    if on_progress:
+                        detail = last_error
+
+                    if status in ("done", "failed") and on_progress:
                         on_progress(stats, chapter, status)
+                    _emit_event(idx, chapter, status, detail)
                 work_queue.task_done()
         finally:
             if driver is not None:
@@ -1056,6 +1274,21 @@ def render_chapters(
                         active_drivers.remove(driver)
 
     def _quit_driver(driver) -> None:
+        try:
+            driver.delete_all_cookies()
+        except Exception:
+            pass
+        try:
+            driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+        except Exception:
+            pass
+        try:
+            driver.execute_cdp_cmd(
+                "Storage.clearDataForOrigin",
+                {"origin": BASE_URL, "storageTypes": "all"},
+            )
+        except Exception:
+            pass
         try:
             driver.quit()
         except Exception:
@@ -1067,12 +1300,15 @@ def render_chapters(
             for future in as_completed(futures):
                 future.result()
     except KeyboardInterrupt:
-        stop_event.set()
+        fatal_event.set()
         with driver_lock:
             for drv in list(active_drivers):
                 _quit_driver(drv)
             active_drivers.clear()
         raise
+
+    if _is_cancelled():
+        stats.cancelled = True
 
     return pdf_paths, stats
 
@@ -1213,33 +1449,56 @@ def _configure_console_encoding() -> None:
                 pass
 
 
+def resolve_book_output_paths(
+    book: BookMeta,
+    *,
+    output_dir: str | Path = ".",
+    output: str | Path | None = None,
+    use_id_name: bool = False,
+    no_subfolder: bool = False,
+    keep_chapters: bool = False,
+) -> tuple[Path, Path]:
+    """Return ``(final_pdf_path, chapters_dir)`` for a book."""
+    base_name = book.book_id if use_id_name else sanitize_filename(book.title, fallback=book.book_id)
+    resolved_output_dir = Path(output_dir).resolve()
+
+    if output:
+        pdf_path = Path(output).resolve()
+        if pdf_path.suffix.lower() != ".pdf":
+            pdf_path = pdf_path.with_suffix(".pdf")
+        book_dir = pdf_path.with_suffix("")
+    elif no_subfolder:
+        pdf_path = resolved_output_dir / f"{base_name}.pdf"
+        book_dir = resolved_output_dir / base_name
+    else:
+        book_dir = resolved_output_dir / base_name
+        pdf_path = book_dir / f"{base_name}.pdf"
+
+    if keep_chapters:
+        if no_subfolder and not output:
+            chapters_dir = resolved_output_dir / f"{base_name} (chapters)"
+        else:
+            chapters_dir = book_dir / "chapters"
+    else:
+        chapters_dir = resolved_output_dir / ".oreilly_cache" / base_name
+
+    return pdf_path, chapters_dir
+
+
 def _resolve_output_paths(
     book: BookMeta,
     args: argparse.Namespace,
     single_book: bool,
 ) -> tuple[Path, Path]:
-    """Return ``(final_pdf_path, chapters_dir)`` for a book."""
-    base_name = book.book_id if args.use_id_name else sanitize_filename(book.title, fallback=book.book_id)
-    output_dir = Path(args.output_dir).resolve()
-
-    if single_book and args.output:
-        pdf_path = Path(args.output).resolve()
-        if pdf_path.suffix.lower() != ".pdf":
-            pdf_path = pdf_path.with_suffix(".pdf")
-        book_dir = pdf_path.with_suffix("")
-    elif args.no_subfolder:
-        pdf_path = output_dir / f"{base_name}.pdf"
-        book_dir = output_dir / f".{book.book_id}_chapters"
-    else:
-        book_dir = output_dir / base_name
-        pdf_path = book_dir / f"{base_name}.pdf"
-
-    if args.keep_chapters:
-        chapters_dir = book_dir / "chapters"
-    else:
-        chapters_dir = output_dir / ".oreilly_cache" / book.book_id
-
-    return pdf_path, chapters_dir
+    """Return ``(final_pdf_path, chapters_dir)`` for a book from CLI args."""
+    return resolve_book_output_paths(
+        book,
+        output_dir=args.output_dir,
+        output=args.output if single_book else None,
+        use_id_name=args.use_id_name,
+        no_subfolder=args.no_subfolder,
+        keep_chapters=args.keep_chapters,
+    )
 
 
 def _print_progress(stats: RenderStats, chapter: Chapter, status: str) -> None:
@@ -1465,23 +1724,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip rewriting cross-chapter hyperlinks (faster and uses less RAM on huge books).",
     )
     parser.add_argument(
-        "--convert",
-        action="store_true",
-        help=(
-            "Convert local files (.txt, .md, .docx, images) into one PDF instead of "
-            "downloading from O'Reilly (does not require cookies)."
-        ),
-    )
-    parser.add_argument(
-        "--force",
-        action="store_true",
-        help="Overwrite an existing output PDF when using --convert.",
-    )
-    parser.add_argument(
-        "--font",
-        type=Path,
-        default=None,
-        help="Path to a Unicode TTF font file for text inputs when using --convert.",
+        "--keep-cookies",
+        dest="clear_cookies",
+        action="store_false",
+        default=True,
+        help="Keep saved cookies file after download completes (default: clear all cookies).",
     )
     parser.add_argument(
         "-v",
@@ -1550,18 +1797,26 @@ def main(argv: list[str] | None = None) -> int:
     session = build_session(cookies)
 
     if args.check_cookies:
-        book_id = None
-        if targets:
-            try:
-                book_id = extract_book_id(targets[0])
-            except DownloaderError as exc:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
-        ok, msg = verify_cookies_online(session, book_id)
-        print(msg, file=sys.stderr)
-        return 0 if ok else 1
+        try:
+            book_id = None
+            if targets:
+                try:
+                    book_id = extract_book_id(targets[0])
+                except DownloaderError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 1
+            ok, msg = verify_cookies_online(session, book_id)
+            print(msg, file=sys.stderr)
+            return 0 if ok else 1
+        finally:
+            session.cookies.clear()
+            session.close()
+            cookies.clear()
 
     if not targets:
+        session.cookies.clear()
+        session.close()
+        cookies.clear()
         print(
             "Error: Provide at least one Book ID/URL, --batch file, or --check-cookies.",
             file=sys.stderr,
@@ -1569,11 +1824,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.output and len(targets) > 1:
+        session.cookies.clear()
+        session.close()
+        cookies.clear()
         print("Error: -o/--output can only be used with a single book.", file=sys.stderr)
         return 2
 
     single_book = len(targets) == 1
     failed_books: list[str] = []
+    interrupted = False
 
     try:
         for target in targets:
@@ -1585,10 +1844,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"\nError processing {target}: {exc}", file=sys.stderr)
                 failed_books.append(target)
     except KeyboardInterrupt:
+        interrupted = True
         print("\nInterrupted by user. Completed chapters remain cached for resume.", file=sys.stderr)
         return 130
     finally:
+        session.cookies.clear()
         session.close()
+        cookies.clear()
+        if args.clear_cookies and not args.dry_run and not failed_books and not interrupted:
+            explicit = [Path(cookie_source)] if Path(cookie_source).is_file() else []
+            removed = clear_saved_cookies(explicit_paths=explicit)
+            if removed:
+                names = ", ".join(p.name for p in removed)
+                print(f"\nCleared all saved cookie data: {names}", file=sys.stderr)
+            else:
+                print("\nCleared in-memory session cookies.", file=sys.stderr)
 
     if failed_books:
         print(
