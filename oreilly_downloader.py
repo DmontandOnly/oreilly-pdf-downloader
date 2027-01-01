@@ -1731,6 +1731,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Keep saved cookies file after download completes (default: clear all cookies).",
     )
     parser.add_argument(
+        "--convert",
+        action="store_true",
+        help=(
+            "Convert local files (.txt, .md, .docx, images) into one PDF instead of "
+            "downloading from O'Reilly (does not require cookies)."
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing output PDF when using --convert.",
+    )
+    parser.add_argument(
+        "--font",
+        type=Path,
+        default=None,
+        help="Path to a Unicode TTF font file for text inputs when using --convert.",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1742,6 +1761,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     _configure_console_encoding()
     args = parse_args(argv)
+
+    if args.convert:
+        from file_converter import ConverterError, convert_files_to_pdf
+
+        if not args.targets:
+            print("Error: --convert requires at least one input file.", file=sys.stderr)
+            return 1
+        if not args.output:
+            print("Error: --convert requires -o/--output <file.pdf>.", file=sys.stderr)
+            return 1
+        try:
+            stats = convert_files_to_pdf(
+                [Path(t) for t in args.targets],
+                Path(args.output),
+                force=args.force,
+                page_size=args.page_size,
+                margin=args.margin,
+                font_path=args.font,
+            )
+        except ConverterError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"Saved {stats.page_count} page(s) from {stats.file_count} file(s) "
+            f"({format_bytes(stats.file_size_bytes)}) to {stats.output_path}",
+            file=sys.stderr,
+        )
+        return 0
 
     if args.workers < 1 or args.workers > 8:
         print("Error: --workers must be between 1 and 8.", file=sys.stderr)
