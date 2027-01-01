@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local file-to-PDF converter for text, Markdown, images, and DOCX files.
+"""Local file-to-PDF converter for text, Markdown, images, PDF, HTML, spreadsheets, and Office files.
 
 Merges one or more local inputs into a single PDF in argument order, with each
 input starting on a new page. Reuses ``pypdf`` for merging and atomic temp-file
@@ -9,24 +9,41 @@ replacement so errors never leave a partial output PDF.
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import PdfReadError
 
 TEXT_EXTENSIONS = frozenset({".txt", ".md"})
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff"})
+PDF_EXTENSIONS = frozenset({".pdf"})
+HTML_EXTENSIONS = frozenset({".html", ".htm"})
+CSV_EXTENSIONS = frozenset({".csv", ".tsv"})
 DOCX_EXTENSIONS = frozenset({".docx"})
-NON_DOCX_EXTENSIONS = tuple(sorted(TEXT_EXTENSIONS | IMAGE_EXTENSIONS))
-SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | IMAGE_EXTENSIONS | DOCX_EXTENSIONS
+OFFICE_EXTENSIONS = frozenset({".docx", ".xlsx", ".xls", ".ods"})
+SUPPORTED_EXTENSIONS = (
+    TEXT_EXTENSIONS
+    | IMAGE_EXTENSIONS
+    | PDF_EXTENSIONS
+    | HTML_EXTENSIONS
+    | CSV_EXTENSIONS
+    | OFFICE_EXTENSIONS
+)
+NON_OFFICE_EXTENSIONS = tuple(sorted(SUPPORTED_EXTENSIONS - OFFICE_EXTENSIONS))
+NON_DOCX_EXTENSIONS = NON_OFFICE_EXTENSIONS
 LIBREOFFICE_DOWNLOAD_URL = "https://www.libreoffice.org/download/"
+LANDSCAPE_COLUMN_THRESHOLD = 6
 
 PAGE_SIZE_PRESETS_PT: dict[str, tuple[float, float]] = {
     "letter": (612.0, 792.0),
@@ -156,14 +173,29 @@ def validate_font_coverage(text: str, font_path: Path) -> None:
         )
 
 
-def format_non_docx_extensions() -> str:
+def format_non_office_extensions() -> str:
     """Return a readable list of supported extensions that do not require LibreOffice."""
-    return ", ".join(NON_DOCX_EXTENSIONS)
+    return ", ".join(NON_OFFICE_EXTENSIONS)
+
+
+def format_non_docx_extensions() -> str:
+    """Backwards-compatible alias for ``format_non_office_extensions``."""
+    return format_non_office_extensions()
+
+
+def format_office_extensions() -> str:
+    """Return a readable list of Office extensions that require LibreOffice."""
+    return ", ".join(sorted(OFFICE_EXTENSIONS))
+
+
+def has_office_inputs(paths: Sequence[Path]) -> bool:
+    """Return True when any path in ``paths`` requires LibreOffice (Office docs/spreadsheets)."""
+    return any(Path(p).suffix.lower() in OFFICE_EXTENSIONS for p in paths)
 
 
 def has_docx_inputs(paths: Sequence[Path]) -> bool:
-    """Return True when any path in ``paths`` is a ``.docx`` file."""
-    return any(Path(p).suffix.lower() in DOCX_EXTENSIONS for p in paths)
+    """Return True when any path in ``paths`` requires LibreOffice."""
+    return has_office_inputs(paths)
 
 
 def libreoffice_install_command() -> list[str] | None:
@@ -184,15 +216,16 @@ def libreoffice_install_command() -> list[str] | None:
 
 
 def missing_libreoffice_message() -> str:
-    """Build an actionable error explaining that LibreOffice is only needed for ``.docx``."""
-    no_download = format_non_docx_extensions()
+    """Build an actionable error explaining that LibreOffice is only needed for Office files."""
+    office = format_office_extensions()
+    no_download = format_non_office_extensions()
     install_cmd = libreoffice_install_command()
     if install_cmd is not None:
         install_hint = f"Install it with: {' '.join(install_cmd)}"
     else:
         install_hint = f"Download and install it from: {LIBREOFFICE_DOWNLOAD_URL}"
     return (
-        "LibreOffice is required to convert .docx files to PDF (to preserve document layout), "
+        f"LibreOffice is required to convert Office files ({office}) to PDF (to preserve layout), "
         "but 'soffice' was not found on PATH or in standard install locations.\n"
         f"File types that do NOT require LibreOffice: {no_download}.\n"
         f"{install_hint}"
@@ -403,15 +436,190 @@ def add_image(
     return frame_count
 
 
-def add_docx(
+def add_pdf(input_path: Path, pdf_out: Path) -> int:
+    """Validate and pass through an existing ``.pdf`` file unchanged."""
+    try:
+        reader = PdfReader(str(input_path))
+        if reader.is_encrypted:
+            raise ConverterError(
+                f"PDF file is encrypted and cannot be merged: {input_path}"
+            )
+        page_count = len(reader.pages)
+    except ConverterError:
+        raise
+    except (PdfReadError, OSError, ValueError) as exc:
+        raise ConverterError(f"Corrupt or unreadable PDF file {input_path}: {exc}") from exc
+
+    if page_count == 0:
+        raise ConverterError(f"PDF file contains no pages: {input_path}")
+
+    writer = PdfWriter()
+    try:
+        writer.append(str(input_path))
+        with pdf_out.open("wb") as fh:
+            writer.write(fh)
+    finally:
+        writer.close()
+    return page_count
+
+
+def _create_html_driver():
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+
+    options = Options()
+    options.add_argument("--headless=new")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-extensions")
+    return webdriver.Chrome(options=options)
+
+
+def add_html(
+    input_path: Path,
+    pdf_out: Path,
+    *,
+    page_size_pt: tuple[float, float] = PAGE_SIZE_PRESETS_PT["letter"],
+    margin_pt: float = 43.2,
+    timeout: float = 30.0,
+) -> int:
+    """Render a local ``.html`` or ``.htm`` file to PDF via headless Chrome CDP."""
+    if timeout <= 0:
+        raise ConverterError("HTML conversion timeout must be positive.")
+
+    try:
+        driver = _create_html_driver()
+    except Exception as exc:
+        raise ConverterError(
+            "Google Chrome (with Selenium) is required to convert .html/.htm files to PDF: "
+            f"{exc}"
+        ) from exc
+
+    try:
+        driver.set_page_load_timeout(timeout)
+        driver.get(input_path.resolve().as_uri())
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ready = driver.execute_script("return document.readyState")
+            if ready == "complete":
+                break
+            time.sleep(0.1)
+        else:
+            raise ConverterError(
+                f"Timed out after {timeout:.0f}s waiting for HTML file to load: {input_path}"
+            )
+
+        result = driver.execute_cdp_cmd(
+            "Page.printToPDF",
+            {
+                "printBackground": True,
+                "paperWidth": page_size_pt[0] / 72.0,
+                "paperHeight": page_size_pt[1] / 72.0,
+                "marginTop": margin_pt / 72.0,
+                "marginBottom": margin_pt / 72.0,
+                "marginLeft": margin_pt / 72.0,
+                "marginRight": margin_pt / 72.0,
+            },
+        )
+        pdf_bytes = base64.b64decode(result["data"])
+    except ConverterError:
+        raise
+    except Exception as exc:
+        raise ConverterError(f"Failed to render HTML file {input_path}: {exc}") from exc
+    finally:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+    pdf_out.write_bytes(pdf_bytes)
+    reader = PdfReader(str(pdf_out))
+    page_count = len(reader.pages)
+    if page_count == 0:
+        raise ConverterError(f"Rendered HTML produced an empty PDF: {input_path}")
+    return page_count
+
+
+def add_spreadsheet_text(
+    input_path: Path,
+    pdf_out: Path,
+    *,
+    page_size_pt: tuple[float, float] = PAGE_SIZE_PRESETS_PT["letter"],
+    margin_pt: float = 43.2,
+    font_path: Path | None = None,
+) -> int:
+    """Render a UTF-8 ``.csv`` or ``.tsv`` file as a paginated PDF table."""
+    from fpdf.fonts import FontFace
+
+    try:
+        raw_bytes = input_path.read_bytes()
+    except OSError as exc:
+        raise ConverterError(f"Could not read spreadsheet file {input_path}: {exc}") from exc
+
+    if not raw_bytes:
+        raise ConverterError(f"Input file is empty: {input_path}")
+
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ConverterError(f"Spreadsheet file is not valid UTF-8: {input_path} ({exc})") from exc
+
+    delimiter = "\t" if input_path.suffix.lower() == ".tsv" else ","
+    rows = list(csv.reader(text.splitlines(), delimiter=delimiter))
+    if not rows or all(not any(cell.strip() for cell in row) for row in rows):
+        raise ConverterError(f"Spreadsheet file contains no data rows: {input_path}")
+
+    max_cols = max(len(row) for row in rows)
+    padded_rows = [row + [""] * (max_cols - len(row)) for row in rows]
+
+    all_text = "\n".join("\n".join(row) for row in padded_rows)
+    resolved_font = find_unicode_font(font_path)
+    validate_font_coverage(all_text, resolved_font)
+
+    page_w, page_h = page_size_pt
+    if max_cols >= LANDSCAPE_COLUMN_THRESHOLD and page_w < page_h:
+        page_size_pt = (page_h, page_w)
+
+    font_size = 8.5 if max_cols >= LANDSCAPE_COLUMN_THRESHOLD else 9.5
+    line_height = font_size * 1.45
+
+    pdf = _new_fpdf(page_size_pt, margin_pt)
+    pdf.add_font(family="TableFont", fname=str(resolved_font))
+    pdf.set_font("TableFont", size=font_size)
+    pdf.add_page()
+
+    headings_style = FontFace(color=(24, 28, 35), fill_color=(240, 242, 245))
+    with pdf.table(
+        borders_layout="ALL",
+        cell_fill_color=(250, 251, 252),
+        cell_fill_mode="EVEN_ROWS",
+        line_height=line_height,
+        padding=3,
+        text_align="LEFT",
+        headings_style=headings_style,
+        first_row_as_headings=True,
+        repeat_headings=1,
+    ) as table:
+        for row in padded_rows:
+            table_row = table.row()
+            for cell in row:
+                table_row.cell(cell.replace("\r\n", "\n").replace("\r", "\n"))
+
+    pdf.output(str(pdf_out))
+    return len(pdf.pages)
+
+
+def add_office_document(
     input_path: Path,
     pdf_out: Path,
     *,
     timeout: float = 60.0,
 ) -> int:
-    """Convert a ``.docx`` file to PDF using headless LibreOffice."""
+    """Convert an Office file (``.docx``, ``.xlsx``, ``.xls``, ``.ods``) via headless LibreOffice."""
     if timeout <= 0:
-        raise ConverterError("DOCX conversion timeout must be positive.")
+        raise ConverterError("Office conversion timeout must be positive.")
 
     soffice = find_libreoffice()
     if soffice is None:
@@ -460,6 +668,16 @@ def add_docx(
             raise ConverterError(f"LibreOffice produced an empty PDF for {input_path}.")
         shutil.copyfile(generated, pdf_out)
         return page_count
+
+
+def add_docx(
+    input_path: Path,
+    pdf_out: Path,
+    *,
+    timeout: float = 60.0,
+) -> int:
+    """Convert a ``.docx`` file to PDF using headless LibreOffice."""
+    return add_office_document(input_path, pdf_out, timeout=timeout)
 
 
 def convert_files_to_pdf(
@@ -516,8 +734,25 @@ def convert_files_to_pdf(
                     page_size_pt=page_size_pt,
                     margin_pt=margin_pt,
                 )
-            elif ext in DOCX_EXTENSIONS:
-                pages = add_docx(path, part_pdf, timeout=docx_timeout)
+            elif ext in PDF_EXTENSIONS:
+                pages = add_pdf(path, part_pdf)
+            elif ext in HTML_EXTENSIONS:
+                pages = add_html(
+                    path,
+                    part_pdf,
+                    page_size_pt=page_size_pt,
+                    margin_pt=margin_pt,
+                )
+            elif ext in CSV_EXTENSIONS:
+                pages = add_spreadsheet_text(
+                    path,
+                    part_pdf,
+                    page_size_pt=page_size_pt,
+                    margin_pt=margin_pt,
+                    font_path=font_path,
+                )
+            elif ext in OFFICE_EXTENSIONS:
+                pages = add_office_document(path, part_pdf, timeout=docx_timeout)
             else:
                 raise ConverterError(f"Unsupported file type '{ext}' for {path}")
 
